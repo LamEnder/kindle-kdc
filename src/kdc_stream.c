@@ -78,6 +78,9 @@ void kdc_stream_free(kdc_stream_t *s)
 	free(s->m_tile);
 	free(s->past);
 	free(s->past_t);
+	free(s->past_at);
+	free(s->t_copy);
+	free(s->t_stir);
 	memset(s, 0, sizeof *s);
 }
 
@@ -174,14 +177,19 @@ int kdc_stream_ahead(kdc_stream_t *s, int n)
 	s->nslots = KDC_STREAM_PAST + n;
 	s->past = malloc((size_t)s->nslots * (size_t)s->ntiles * sizeof *s->past);
 	s->past_t = calloc((size_t)s->nslots, sizeof *s->past_t);
-	return s->past && s->past_t ? 0 : -1;
+	s->past_at = calloc((size_t)s->nslots, (size_t)s->ntiles);
+	s->t_copy = calloc(1, (size_t)s->ntiles);
+	s->t_stir = malloc((size_t)s->ntiles);
+	if (!s->past || !s->past_t || !s->past_at || !s->t_copy || !s->t_stir) return -1;
+	memset(s->t_stir, 1, (size_t)s->ntiles);
+	return 0;
 }
 
 int kdc_stream_hold(kdc_stream_t *s) { return kdc_stream_ahead(s, 0); }
 
 /* One tile row of the frame as raw targets. */
 static void frame_bits(const kdc_stream_t *s, int ty, const uint8_t *frame, const uint8_t *fresh,
-                       uint32_t (*restrict out)[KDC_TILE])
+                       uint32_t *const *out)
 {
 	int y0 = ty * KDC_TILE, rows = s->h - y0 < KDC_TILE ? s->h - y0 : KDC_TILE;
 	int full = s->w / KDC_TILE, rest = s->w % KDC_TILE;
@@ -198,32 +206,75 @@ static void frame_bits(const kdc_stream_t *s, int ty, const uint8_t *frame, cons
 	}
 }
 
-/* tgt = where all slots agree, their value. Returns bit 0: a target changed,
- * bit 1: some pixel is held back. */
-static int settle_targets(kdc_stream_t *s, int ti, const int *slot, int n)
+static inline uint32_t *past_tile(const kdc_stream_t *s, int slot, int ti)
 {
-	uint32_t all[KDC_TILE], any[KDC_TILE], ch = 0, held = 0;
-	uint32_t *restrict tgt = s->tile[ti].tgt;
-	const uint32_t *restrict now = s->past[(size_t)slot[0] * (size_t)s->ntiles + (size_t)ti];
-	memcpy(all, now, sizeof all);
-	memcpy(any, now, sizeof any);
-	for (int j = 1; j < n; j++) {
-		const uint32_t *restrict p = s->past[(size_t)slot[j] * (size_t)s->ntiles + (size_t)ti];
-		for (int i = 0; i < KDC_TILE; i++) { all[i] &= p[i]; any[i] |= p[i]; }
+	return s->past[(size_t)s->past_at[(size_t)slot * (size_t)s->ntiles + (size_t)ti] * (size_t)s->ntiles + (size_t)ti];
+}
+
+/* tgt = where all n frames agree, their value; p[0] is the current one.
+ * Returns bit 0: a target changed, bit 1: some pixel is held back. */
+static inline __attribute__((always_inline))
+int settle(uint32_t *restrict tgt, const uint32_t *const *p, int n)
+{
+#ifdef __ARM_NEON
+	uint32x4_t ch = vdupq_n_u32(0), held = ch;
+	for (int i = 0; i < KDC_TILE; i += 4) {
+		uint32x4_t now = vld1q_u32(p[0] + i), all = now, any = now, old = vld1q_u32(tgt + i);
+		for (int j = 1; j < n; j++) {
+			uint32x4_t x = vld1q_u32(p[j] + i);
+			all = vandq_u32(all, x);
+			any = vorrq_u32(any, x);
+		}
+		uint32x4_t t = vorrq_u32(vandq_u32(old, any), all);
+		ch = vorrq_u32(ch, veorq_u32(t, old));
+		held = vorrq_u32(held, veorq_u32(t, now));
+		vst1q_u32(tgt + i, t);
 	}
+	uint32x2_t c = vorr_u32(vget_low_u32(ch), vget_high_u32(ch)), h = vorr_u32(vget_low_u32(held), vget_high_u32(held));
+	c = vpmax_u32(c, h);
+	return (vget_lane_u32(c, 0) != 0) | (vget_lane_u32(c, 1) != 0) << 1;
+#else
+	uint32_t ch = 0, held = 0;
 	for (int i = 0; i < KDC_TILE; i++) {
-		uint32_t t = (tgt[i] & any[i]) | all[i];
+		uint32_t all = p[0][i], any = all;
+		for (int j = 1; j < n; j++) { all &= p[j][i]; any |= p[j][i]; }
+		uint32_t t = (tgt[i] & any) | all;
 		ch |= t ^ tgt[i];
-		held |= t ^ now[i];
+		held |= t ^ p[0][i];
 		tgt[i] = t;
 	}
 	return (ch != 0) | (held != 0) << 1;
+#endif
+}
+
+static int settle_targets(kdc_stream_t *s, int ti, const int *slot, int n)
+{
+	const uint32_t *p[KDC_STREAM_PAST];
+	int m = 1;
+	p[0] = past_tile(s, slot[0], ti);
+	for (int j = 1; j < n; j++) {       /* frames that share a copy count once */
+		p[m] = past_tile(s, slot[j], ti);
+		m += p[m] != p[m - 1];
+	}
+	uint32_t *tgt = s->tile[ti].tgt;
+	switch (m) {                        /* constant counts unroll */
+	case 1: return settle(tgt, p, 1);
+	case 2: return settle(tgt, p, 2);
+	case 3: return settle(tgt, p, 3);
+	case 4: return settle(tgt, p, 4);
+	default: return settle(tgt, p, m);
+	}
 }
 
 /* Moves one frame on, without looking at targets yet. */
 static void next_slot(kdc_stream_t *s)
 {
+	const uint8_t *restrict old = s->past_at + (size_t)s->past_new * (size_t)s->ntiles;
+	const int first = s->past_n == 0;
 	s->past_new = (s->past_new + 1) % s->nslots;
+	const uint8_t *restrict now = s->past_at + (size_t)s->past_new * (size_t)s->ntiles;
+	uint8_t *restrict stir = s->t_stir;
+	for (int ti = 0; ti < s->ntiles; ti++) stir[ti] |= first | (now[ti] != old[ti]);
 	s->ahead_n--;
 	s->moved++;
 	if (s->past_n < KDC_STREAM_PAST) s->past_n++;
@@ -240,17 +291,23 @@ static void push(kdc_stream_t *s, const uint8_t *frame, uint32_t (*bits)[KDC_TIL
 	s->ahead_n++;
 	if (s->past_n > s->nslots - s->ahead_n) s->past_n = s->nslots - s->ahead_n;
 	s->past_t[cur] = t;
+	const uint8_t *was = s->past_at + (size_t)prev * nt;
+	uint8_t *at = s->past_at + (size_t)cur * nt;
+	uint32_t *out[s->tcols];
 	for (int ty = 0; ty < s->trows; ty++) {
 		const int row = ty * s->tcols;
-		uint32_t (*out)[KDC_TILE] = s->past + (size_t)cur * nt + row;
-		for (int tx = 0; tx < s->tcols; tx++)
-			if (!damage[row + tx])
-				memcpy(out[tx], any ? s->past[(size_t)prev * nt + (size_t)(row + tx)]
-				                    : s->tile[row + tx].tgt, sizeof *out);
-			else if (!frame)
-				memcpy(out[tx], bits[row + tx], sizeof *out);
+		for (int tx = 0; tx < s->tcols; tx++) {
+			const int ti = row + tx;
+			if (any && !damage[ti]) { at[ti] = was[ti]; continue; }
+			/* The other nslots - 1 frames use at most that many copies, the
+			 * newest ones, so the one after them is free. */
+			at[ti] = s->t_copy[ti] = (uint8_t)((s->t_copy[ti] + 1) % s->nslots);
+			out[tx] = s->past[(size_t)at[ti] * nt + (size_t)ti];
+			if (!damage[ti]) memcpy(out[tx], s->tile[ti].tgt, sizeof *s->past);
+			else if (!frame) memcpy(out[tx], bits[ti], sizeof *s->past);
 			else if (s->h - ty * KDC_TILE < KDC_TILE)
-				memset(out[tx], 0, sizeof *out);    /* rows below the edge */
+				memset(out[tx], 0, sizeof *s->past);    /* rows below the edge */
+		}
 		if (frame) frame_bits(s, ty, frame, damage + row, out);
 	}
 }
@@ -385,7 +442,11 @@ void kdc_stream_advance(kdc_stream_t *s, double now, double hold)
 	}
 	s->held = s->changed = 0;
 	for (int ti = 0; ti < s->ntiles; ti++) {
+		/* Not stirred: the targets were the last frame's, and this one is
+		 * the same. They stay then, whatever the frames before it say. */
+		if (!s->t_stir[ti]) continue;
 		int r = settle_targets(s, ti, slot, n);
+		s->t_stir[ti] = r >> 1 & 1;
 		s->t_want[ti] |= r & 1;
 		s->changed |= r & 1;
 		s->held |= r >> 1;
@@ -402,7 +463,10 @@ void kdc_stream_release(kdc_stream_t *s)
 {
 	if (!s->past || !s->past_n) return;
 	for (int ti = 0; ti < s->ntiles; ti++)
-		s->t_want[ti] |= settle_targets(s, ti, &s->past_new, 1) & 1;
+		if (s->t_stir[ti]) {
+			s->t_want[ti] |= settle_targets(s, ti, &s->past_new, 1) & 1;
+			s->t_stir[ti] = 0;
+		}
 	s->past_n = 1;
 	s->past_t[s->past_new] = -1e12;     /* the next frame starts a new window */
 	s->held = 0;
@@ -544,7 +608,7 @@ static int arm_tile(kdc_stream_t *s, int ti, uint32_t *restrict out, int flipped
 	int left = s->w - tx * KDC_TILE, rows = s->h - ty * KDC_TILE;
 	const uint32_t in = left >= KDC_TILE ? 0xFFFFFFFFu : (1u << left) - 1;
 	for (int j = 0; s->past && s->past_n + s->ahead_n > 0 && j <= s->ahead_n; j++) {
-		const uint32_t *restrict p = s->past[(size_t)((s->past_new + j) % s->nslots) * (size_t)s->ntiles + (size_t)ti];
+		const uint32_t *restrict p = past_tile(s, (s->past_new + j) % s->nslots, ti);
 		for (int i = 0; i < KDC_TILE; i++) soon[i] |= p[i];
 	}
 	for (int i = 0; i < KDC_TILE; i++) {

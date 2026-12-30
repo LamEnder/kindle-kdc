@@ -79,7 +79,12 @@ typedef struct {
 	int n_want;
 
 	/* Hold filter: targets of the last few frames, see kdc_stream_hold. */
-	uint32_t (*past)[KDC_TILE]; /* [slot * ntiles + tile], NULL = off */
+	uint32_t (*past)[KDC_TILE]; /* [copy * ntiles + tile], NULL = off */
+	/* A tile that a frame leaves alone needs no new copy: past_at[slot *
+	 * ntiles + tile] says which one the frame of a slot uses. */
+	uint8_t *past_at;
+	uint8_t *t_copy;            /* newest copy */
+	uint8_t *t_stir;            /* targets may differ from the current frame */
 	double *past_t;             /* [slot], when due */
 	int past_n, past_new;       /* valid slots, slot of the current frame */
 	int nslots, ahead_n;        /* all slots; frames after the current one */
