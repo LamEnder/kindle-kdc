@@ -12,7 +12,16 @@
  *   kdc-probe grays A.pgm B.pgm   a still picture in black/white dots and in
  *                      the stock waveform's 4 gray shades, tap by tap
  *
- * "time", "edges" and "grays" need the UI paused (kdc-session.sh pause) and the stock waveform
+ *   kdc-probe queue    update rate of a video-sized area with one picture
+ *                      buffer (each update waits for the one before) and with
+ *                      two (the next one is queued already)
+ *
+ *   kdc-probe load     the same with one buffer while the processor is as busy
+ *                      as in playback (nice -10), with the kernel's copy worker
+ *                      pxp_dispatch at its own priority and at -15; its
+ *                      priority is put back afterwards
+ *
+ * "time", "edges", "grays", "queue" and "load" need the UI paused (kdc-session.sh pause) and the stock waveform
  * loaded (kdc-pulse.sh restore). It puts the fb mode and contents back.
  *
  * What it answers:
@@ -34,7 +43,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -250,6 +263,162 @@ static int timing(void)
 out_close:
 	kdc_dev_close(&d);
 	return r;
+}
+
+/* Update n flips every 12th pixel, so none is touched again while it is still
+ * driven. After 24 updates all are white again. */
+static void dots(uint8_t *fb, int stride, kdc_rect_t r, int n)
+{
+	uint8_t row[2048];
+	for (int i = 0; i < r.w + 12; i++) {
+		int p = i % 12;                     /* flips so far: updates p, p + 12, ... <= n */
+		row[i] = (n >= p && ((n - p) / 12 + 1) & 1) ? 0x00 : 0xFF;
+	}
+	for (int y = 0; y < r.h; y++)
+		memcpy(fb + (size_t)(r.y + y) * stride + r.x, row + y * 5 % 12, (size_t)r.w);
+}
+
+static int rate(kdc_dev_t *d, uint32_t phys, int two, int steps)
+{
+	const kdc_rect_t r = { 128, 0, 815, d->h };
+	uint32_t m[2] = { 0 }, last = 0;
+	double t0 = now_ms(), prev = t0, draw = 0, send = 0, worst = 0;
+	for (int n = 0; n < steps && !stop; n++) {
+		size_t at = two ? (size_t)(1 + (n & 1)) * 1536 * (size_t)d->stride : 0;
+		double a = now_ms();
+		dots(two ? d->map + at : d->fb, d->stride, r, n);
+		double b = now_ms();
+		struct mxcfb_update_data u = {
+			.update_region = { (uint32_t)r.y, (uint32_t)r.x, (uint32_t)r.w, (uint32_t)r.h },
+			.waveform_mode = WAVEFORM_MODE_A2, .update_mode = UPDATE_MODE_PARTIAL,
+			.update_marker = ++d->marker, .temp = TEMP_USE_AMBIENT,
+			.hist_bw_waveform_mode = WAVEFORM_MODE_DU, .hist_gray_waveform_mode = WAVEFORM_MODE_GC16,
+		};
+		if (two) {
+			u.flags = 0x100;                /* EPDC_FLAG_USE_ALT_BUFFER */
+			u.alt_buffer_data = (struct mxcfb_alt_buffer_data){ phys + (uint32_t)at, (uint32_t)d->stride,
+			                                                    (uint32_t)d->h, u.update_region };
+		}
+		if (ioctl(d->fd, MXCFB_SEND_UPDATE, &u) < 0) { perror("SEND_UPDATE"); return -1; }
+		last = m[n & 1] = d->marker;
+		double c = now_ms();
+		/* two: the older one is done, its buffer is free for the next frame */
+		if ((!two || n) && wait_submitted(d, m[two ? ~n & 1 : n & 1])) return -1;
+		double e = now_ms();
+		draw += b - a;
+		send += c - b;
+		if (n > 1 && e - prev > worst) worst = e - prev;
+		prev = e;
+	}
+	if (wait_submitted(d, last)) return -1;
+	double t = now_ms() - t0;
+	printf("  %-12s %5.1f ms per update = %4.1f per second (longest %.0f ms; drawing %.1f, sending %.1f ms)\n",
+	       two ? "two buffers" : "one buffer", t / steps, 1000 * steps / t, worst, draw / steps, send / steps);
+	fflush(stdout);
+	return kdc_dev_wait(d, last) < 0 ? -1 : 0;
+}
+
+/* Kernel thread by name (it has no command line), or 0. */
+static pid_t kthread_pid(const char *name)
+{
+	DIR *dir = opendir("/proc");
+	struct dirent *e;
+	pid_t pid = 0;
+	while (dir && !pid && (e = readdir(dir))) {
+		char p[300], c[32] = "";
+		if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+		snprintf(p, sizeof p, "/proc/%s/comm", e->d_name);
+		FILE *f = fopen(p, "r");
+		if (!f) continue;
+		if (fgets(c, sizeof c, f)) c[strcspn(c, "\n")] = 0;
+		fclose(f);
+		if (!strcmp(c, name)) pid = (pid_t)atoi(e->d_name);
+	}
+	if (dir) closedir(dir);
+	return pid;
+}
+
+/* A child that uses 27 ms of processor time per 33.3 ms, like 640x360 video. */
+static pid_t busy_start(void)
+{
+	pid_t parent = getpid(), p = fork();
+	if (p) return p;
+	signal(SIGINT, SIG_DFL);
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
+	if (getppid() != parent) _exit(0);
+	static uint8_t a[1 << 19], b[1 << 19];
+	double next = now_ms();
+	for (;;) {
+		struct timespec c;
+		clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c);
+		double end = c.tv_sec * 1e3 + c.tv_nsec / 1e6 + 27, t;
+		do {
+			for (int i = 0; i < (1 << 16); i++) a[i * 8] = (uint8_t)(b[i * 8 + 1] * 3 + a[i * 8]);
+			clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c);
+		} while (c.tv_sec * 1e3 + c.tv_nsec / 1e6 < end);
+		next += 1000 / 30.0;
+		t = now_ms();
+		if (next > t) {
+			struct timespec ts = { 0, (long)((next - t) * 1e6) };
+			nanosleep(&ts, NULL);
+		} else {
+			next = t;
+		}
+	}
+}
+
+static int queue_test(int load)
+{
+	kdc_dev_t d;
+	struct fb_fix_screeninfo x;
+	struct fb_var_screeninfo v;
+	uint32_t m;
+	int bad = 0, temp = 0;
+	if (open_dev(&d)) return 1;
+	uint8_t *save = malloc(d.map_len);
+	if (!save || ioctl(d.fd, FBIOGET_FSCREENINFO, &x) || ioctl(d.fd, FBIOGET_VSCREENINFO, &v) ||
+	    v.yoffset || v.xoffset || d.w < 943 || d.map_len < (size_t)3 * 1536 * (size_t)d.stride) {
+		fprintf(stderr, "unexpected framebuffer layout; nothing done\n");
+		free(save);
+		kdc_dev_close(&d);
+		return 1;
+	}
+	memcpy(save, d.map, d.map_len);
+	kdc_dev_temperature(&d, &temp);
+	kdc_dev_set_pwrdown(&d, 1000);
+	printf("panel %d C, battery %d%%\n", temp, kdc_battery_pct());
+	pid_t worker = load ? kthread_pid("pxp_dispatch") : 0, child = 0;
+	int was = worker ? getpriority(PRIO_PROCESS, (id_t)worker) : 0;
+	if (load && (!worker || setpriority(PRIO_PROCESS, 0, -10))) {
+		fprintf(stderr, "no pxp_dispatch, or no right to set priorities\n");
+		bad = 1;
+	}
+	for (int rep = 0; rep < (load ? 5 : 4) && !bad && !stop; rep++) {
+		if (load) {
+			int prio = rep && !(rep & 1) ? -15 : was;
+			if (setpriority(PRIO_PROCESS, (id_t)worker, prio)) { perror("setpriority"); bad = 1; break; }
+			if (rep == 1 && (child = busy_start()) < 0) { perror("fork"); child = 0; bad = 1; break; }
+			printf("%s, worker at %d:\n", child ? "busy" : "idle", prio);
+		}
+		memset(d.fb, 0xFF, (size_t)d.h * d.stride);
+		bad = submit(&d, (kdc_rect_t){ 0, 0, d.w, d.h }, WAVEFORM_MODE_GC16, 1, &m) || kdc_dev_wait(&d, m) ||
+		      rate(&d, (uint32_t)x.smem_start, !load && rep & 1, 96);
+		struct timespec ts = { 2, 0 };      /* time to look for dots left behind */
+		nanosleep(&ts, NULL);
+	}
+	if (child) { kill(child, SIGKILL); waitpid(child, NULL, 0); }
+	if (worker) {
+		setpriority(PRIO_PROCESS, (id_t)worker, was);
+		printf("worker's priority is back at %d\n", getpriority(PRIO_PROCESS, (id_t)worker));
+	}
+	memcpy(d.map, save, d.map_len);
+	if (submit(&d, (kdc_rect_t){ 0, 0, d.w, d.h }, WAVEFORM_MODE_GC16, 1, &m) == 0) kdc_dev_wait(&d, m);
+	kdc_dev_restore_pwrdown(&d);
+	free(save);
+	kdc_dev_close(&d);
+	return bad || stop;
 }
 
 /* Four quarters get the same history: a black disc that grows and shrinks as
@@ -553,6 +722,12 @@ int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "info")) return info();
 	if (argc == 2 && !strcmp(argv[1], "time")) return timing();
+	if (argc == 2 && (!strcmp(argv[1], "queue") || !strcmp(argv[1], "load"))) {
+		signal(SIGINT, on_sig);
+		signal(SIGTERM, on_sig);
+		signal(SIGHUP, on_sig);
+		return queue_test(argv[1][0] == 'l');
+	}
 	if (argc == 2 && !strcmp(argv[1], "edges")) {
 		signal(SIGINT, on_sig);
 		signal(SIGTERM, on_sig);
@@ -567,6 +742,6 @@ int main(int argc, char **argv)
 	}
 	if (argc == 4 && !strcmp(argv[1], "grays-sim")) return grays(1, argv[2], argv[3]);
 	if (argc == 2 && !strcmp(argv[1], "edges-sim")) return edges(1);
-	fprintf(stderr, "usage: %s info | time | edges | grays A.pgm B.pgm\n", argv[0]);
+	fprintf(stderr, "usage: %s info | time | queue | load | edges | grays A.pgm B.pgm\n", argv[0]);
 	return 2;
 }
