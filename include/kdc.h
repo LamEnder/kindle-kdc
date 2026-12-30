@@ -197,6 +197,14 @@ uint8_t *kdc_frame_begin(kdc_t *k, int keep);
  * replaced and its damage is merged. */
 int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage);
 
+/* The same for a frame that comes late_ms after its time. If frames are queued
+ * (overlapped mode with the repaint) it is still shown when it should have
+ * been, as long as it is less late than the queue is long. Producers should
+ * accept up to kdc_slack_ms (0 = no queue): the later frames come, the less
+ * the repaint knows about what follows. */
+int kdc_frame_publish_late(kdc_t *k, const kdc_rect_t *damage, int ndamage, double late_ms);
+double kdc_slack_ms(kdc_t *k);
+
 /* 1 while a published frame has not been taken by the display thread yet.
  * Producers that are CPU-bound (e.g. video on the PW4's single core) can skip
  * preparing frames while this is set instead of preparing frames that would

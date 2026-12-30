@@ -155,7 +155,7 @@ kdc_close(k);      /* waits, cleans, restores power settings */
 ```
 
 For gmplay, replace `canvas_present` with: scale and rotate the luma into
-`kdc_frame_begin(k, 0)`, then `kdc_frame_publish`. Don't dither yourself; kdc
+`kdc_frame_begin(k, 0)`, then `kdc_frame_publish` (or `kdc_frame_publish_late` if it comes after its time). Don't dither yourself; kdc
 quantizes with a fixed 8×8 Bayer pattern tied to screen positions, so a still
 image stays still. Overdrive and update waits go away. Frames the panel can't
 keep up with are dropped at the mailbox, and only the latest one is driven.

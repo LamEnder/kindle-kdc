@@ -1338,6 +1338,20 @@ uint8_t *kdc_frame_begin(kdc_t *k, int keep)
 
 int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage)
 {
+	return kdc_frame_publish_late(k, damage, ndamage, 0);
+}
+
+double kdc_slack_ms(kdc_t *k)
+{
+	if (k->cfg.mode != KDC_MODE_STREAM) return 0;
+	pthread_mutex_lock(&k->mu);
+	double r = stream_ahead_ms(k) / 3;
+	pthread_mutex_unlock(&k->mu);
+	return r;
+}
+
+int kdc_frame_publish_late(kdc_t *k, const kdc_rect_t *damage, int ndamage, double late_ms)
+{
 	int tc = k->plan.tcols, tr = k->plan.trows;
 	uint8_t *d = k->dmg[k->back];
 	if (!damage || ndamage <= 0) {
@@ -1365,7 +1379,10 @@ int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage)
 	int t = k->back; k->back = k->mail; k->mail = t;
 	memset(k->dmg[k->back], 0, (size_t)k->plan.ntiles);
 	k->mail_fresh = 1;
-	k->mail_t = now_ms();
+	/* The queue is sorted by time: never before the previous frame. */
+	double ahead = k->cfg.mode == KDC_MODE_STREAM ? stream_ahead_ms(k) : 0, prev = k->mail_t;
+	k->mail_t = now_ms() - (late_ms <= 0 ? 0 : late_ms < ahead ? late_ms : ahead);
+	if (k->mail_t < prev) k->mail_t = prev;
 	k->latest = k->mail;
 	int failed = k->failed;
 	pthread_cond_signal(&k->wake);

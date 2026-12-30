@@ -1074,6 +1074,69 @@ static void test_stream_room(void)
 	kdc_close(k);
 }
 
+/* Time from publishing one change, late_ms after its time, until it is done. */
+static double late_change(double late_ms)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 128; c.sim_height = 128;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_repaint_ms = 60000;                    /* only for the queue */
+	c.sim_submit_ms = 5;
+	c.sim_drive_ms = 95;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return -1;
+	CHECK(kdc_slack_ms(k) >= 60);
+	memset(kdc_frame_begin(k, 0), 0, 128 * 128);
+	double t0 = test_ms();
+	kdc_frame_publish_late(k, NULL, 0, late_ms);
+	CHECK(kdc_flush(k, 3000) == 0);
+	double t = test_ms() - t0;
+	CHECK(kdc_sim_optical(k)[64 * 128 + 64] == 0);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+	return t;
+}
+
+/* A late frame is shown at its own time, and frames that come in bursts (a
+ * busy CPU) all make it. */
+static void test_stream_late(void)
+{
+	double on_time = late_change(0), late = late_change(60), very = late_change(1e6);
+	printf("stream: change done after %.0f ms, 60 ms late: %.0f ms, far too late: %.0f ms\n", on_time, late, very);
+	CHECK(on_time - late > 30 && on_time - late < 90);
+	CHECK(very > 60 && very < late);
+
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 128; c.sim_height = 128;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_repaint_ms = 200;
+	c.sim_submit_ms = 5;
+	c.sim_drive_ms = 95;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	uint32_t rnd = 5;
+	double t0 = test_ms();
+	for (int i = 0; i < 48; i++) {
+		double due = t0 + i * 42, left = due + (i % 4 ? 0 : 70) - test_ms();
+		struct timespec dt = { 0, (long)(left * 1e6) };
+		if (left > 0) nanosleep(&dt, NULL);
+		while (kdc_frame_pending(k)) nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+		uint8_t *f = kdc_frame_begin(k, 0);
+		for (int j = 0; j < 128 * 128; j++) f[j] = ref_rnd(&rnd) & 0x100 ? 255 : 0;
+		kdc_frame_publish_late(k, NULL, 0, test_ms() - due);
+	}
+	CHECK(kdc_flush(k, 3000) == 0);
+	kdc_stats_t st;
+	kdc_get_stats(k, &st);
+	CHECK(st.frames_in == 48 && st.frames_dropped == 0);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+}
+
 static void test_stream_turn_back(void)
 {
 	/* Players report the whole picture as damaged; only real changes count. */
@@ -1174,6 +1237,7 @@ int main(int argc, char **argv)
 	test_stream(1, 20, 4, KDC_STREAM_A2, 2);
 	test_stream_repaint();
 	test_stream_room();
+	test_stream_late();
 	test_stream_wrap();
 	if (failures) {
 		printf("%d check(s) FAILED\n", failures);
