@@ -1137,6 +1137,199 @@ static void test_stream_late(void)
 	kdc_close(k);
 }
 
+/* 40 frames, one every gap ms, on a panel that takes submit ms per update. */
+static void counted(double submit, int gap, int still, kdc_stats_t *st)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 128; c.sim_height = 128;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_hold_ms = 1;
+	c.stream_repaint_ms = 100000;       /* for the queue */
+	c.sim_submit_ms = submit;
+	c.sim_drive_ms = 30;
+	memset(st, 0, sizeof *st);
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	double t0 = test_ms();
+	for (int i = 0; i < 40; i++) {
+		double left = t0 + i * gap - test_ms();
+		if (left > 0) nanosleep(&(struct timespec){ 0, (long)(left * 1e6) }, NULL);
+		uint8_t *f = kdc_frame_begin(k, 0);
+		memset(f, 255, 128 * 128);
+		memset(f + (still ? 0 : i) * 128, 0, 128);     /* a line moving down */
+		kdc_frame_publish(k, NULL, 0);
+	}
+	CHECK(kdc_flush(k, 5000) == 0);
+	kdc_get_stats(k, st);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+	printf("stream: %d ms submits, %d ms frames: due %d, shown %d (%d late), same %d, merged %d, start %.0f ms (max %.0f)\n",
+	       (int)submit, gap, (int)st->frames_due, (int)st->frames_shown, (int)st->frames_late, (int)st->frames_same,
+	       (int)st->frames_merged, st->avg_show_ms, st->max_show_ms);
+	CHECK(st->frames_due + st->frames_dropped == 40);
+	CHECK(st->frames_due == st->frames_shown + st->frames_same + st->frames_merged);
+}
+
+/* Frames 30 ms apart that take 1 to 28 ms to draw, by chance: told how late
+ * each one is, kdc must still show all of them. */
+static void test_stream_uneven(void)
+{
+	kdc_config_t c;
+	kdc_stats_t st;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 128; c.sim_height = 128;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_hold_ms = 1;
+	c.stream_repaint_ms = 100000;
+	c.sim_submit_ms = 12;
+	c.sim_drive_ms = 20;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	double t0 = test_ms();
+	for (int i = 0; i < 60; i++) {
+		double due = t0 + i * 30, left = due + (i % 3 == 0 ? 28 : i % 3 == 1 ? 1 : 10) - test_ms();
+		if (left > 0) nanosleep(&(struct timespec){ 0, (long)(left * 1e6) }, NULL);
+		uint8_t *f = kdc_frame_begin(k, 0);
+		memset(f, 255, 128 * 128);
+		memset(f + i * 128, 0, 128);
+		kdc_frame_publish_late(k, NULL, 0, test_ms() - due - 13);   /* 13: the average */
+	}
+	CHECK(kdc_flush(k, 5000) == 0);
+	kdc_get_stats(k, &st);
+	kdc_close(k);
+	printf("stream: unevenly drawn frames: due %d, shown %d (%d late), merged %d, start max %.0f ms\n",
+	       (int)st.frames_due, (int)st.frames_shown, (int)st.frames_late, (int)st.frames_merged, st.max_show_ms);
+	/* Bunched frames would count as late: the next is due before the update is out. */
+	CHECK(st.frames_merged <= 2 && st.frames_shown >= 56 && st.frames_late <= 5);
+}
+
+/* Bursts of five frames that come due 2 ms apart, as after a delay, on a panel
+ * that takes 12 ms per update: each must still get an update of its own. With
+ * `paint`, black repaints come in between as well. */
+static void test_stream_burst(int paint)
+{
+	kdc_config_t c;
+	kdc_stats_t st;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 128; c.sim_height = 128;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_hold_ms = 1;
+	c.stream_repaint_ms = paint ? 400 : 100000;
+	c.sim_submit_ms = 12;
+	c.sim_drive_ms = 20;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	double t0 = test_ms();
+	for (int i = 0; i < 60; i++) {
+		double left = t0 + i * 26 - test_ms();
+		if (left > 0) nanosleep(&(struct timespec){ 0, (long)(left * 1e6) }, NULL);
+		uint8_t *f = kdc_frame_begin(k, 0);
+		memset(f, paint ? 0 : 255, 128 * 128);  /* only black gets repainted */
+		memset(f + i * 2 * 128, paint ? 255 : 0, 2 * 128);
+		kdc_frame_publish_late(k, NULL, 0, test_ms() - (t0 + i / 5 * 130 + i % 5 * 2));
+	}
+	CHECK(kdc_flush(k, 5000) == 0);
+	kdc_get_stats(k, &st);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+	printf("stream: bursts%s: due %d, shown %d, merged %d (%d blocked), %d repaints, start max %.0f ms\n",
+	       paint ? " with repaints" : "", (int)st.frames_due, (int)st.frames_shown, (int)st.frames_merged,
+	       (int)st.frames_blocked, (int)st.repaints, st.max_show_ms);
+	/* A frame whose every pixel is being repainted has to wait for the next. */
+	CHECK(st.frames_merged <= (paint ? 4 : 2) && st.frames_shown >= (paint ? 54 : 56));
+	CHECK(!paint || st.repaints > 0);
+}
+
+static void test_stream_counts(void)
+{
+	kdc_stats_t st;
+	counted(2, 42, 0, &st);             /* a panel that keeps up */
+	CHECK(st.frames_shown >= 36);
+	double sum = 0;
+	for (int i = 0; i < 5; i++) { CHECK(st.show_part_ms[i] >= -0.01); sum += st.show_part_ms[i]; }
+	CHECK(sum > st.avg_show_ms - 0.1 && sum < st.avg_show_ms + 0.1);
+	counted(90, 30, 0, &st);            /* one that takes three frames per update */
+	CHECK(st.frames_merged >= 5 && st.frames_merged + st.frames_dropped >= 20 && st.frames_shown <= 18);
+	counted(2, 30, 1, &st);             /* nothing moves */
+	CHECK(st.frames_same >= 36);
+	CHECK(st.frames_blocked <= st.frames_merged);
+}
+
+/* Frames drawn row by row must end up exactly like the same frames drawn
+ * into the buffer, for any area and when both kinds are mixed. */
+static void test_stream_rows(int fine)
+{
+	const int W = 257, H = 190;
+	kdc_t *k[2] = { NULL, NULL };
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = W; c.sim_height = H;
+	c.mode = KDC_MODE_STREAM;
+	c.sim_submit_ms = 1;
+	c.sim_drive_ms = 5;
+	kdc_rect_t all = { 0, 0, W, H };
+	CHECK(kdc_open(&k[0], &c) == KDC_OK);
+	if (!k[0]) return;
+	CHECK(kdc_rows_begin(k[0], &all, 0) == KDC_ERR_ARG);   /* no filter, no queue */
+	kdc_close(k[0]);
+	c.stream_hold_ms = 10;
+	c.stream_fine_dither = fine;
+	for (int i = 0; i < 2; i++) {
+		CHECK(kdc_open(&k[i], &c) == KDC_OK);
+		if (!k[i]) return;
+	}
+	uint8_t a[257], b[257];
+	kdc_rect_t bad = { 1, 0, W, H };
+	CHECK(kdc_rows_begin(k[1], &bad, 0) == KDC_ERR_ARG);
+	uint8_t *img = malloc((size_t)W * H);
+	for (int it = 0; it < 60; it++) {
+		kdc_rect_t r = { (int)(rnd() % W), (int)(rnd() % H), 0, 0 };
+		r.w = 1 + (int)(rnd() % (unsigned)(W - r.x));
+		r.h = 1 + (int)(rnd() % (unsigned)(H - r.y));
+		if (it % 5 == 0) r = all;
+		/* white around the area in its tiles, the rest is not in the damage */
+		memset(img, 255, (size_t)W * H);
+		int video = it & 1, by_rows = it % 7 != 3;
+		if (by_rows) CHECK(kdc_rows_begin(k[1], &r, video) == KDC_OK);
+		for (int y = r.y, n; y < r.y + r.h; y += n) {
+			uint8_t w[9];
+			n = 1 + (int)(rnd() % 9);
+			if (y + n > r.y + r.h) n = r.y + r.h - y;
+			for (int x = 0; x < r.w; x++) { a[x] = (uint8_t)rnd(); b[x] = (uint8_t)rnd(); }
+			for (int i = 0; i < n; i++) {
+				w[i] = (uint8_t)(rnd() % 4 ? rnd() : rnd() % 2 * 255);
+				for (int x = 0; x < r.w; x++) {
+					int v = (a[x] * (256 - w[i]) + b[x] * w[i] + 128) >> 8;
+					if (video) v = v < 16 ? 0 : v > 235 ? 255 : ((v - 16) * 255 + 109) / 219;
+					img[(y + i) * W + r.x + x] = (uint8_t)v;
+				}
+			}
+			if (by_rows) kdc_rows_put(k[1], y, n, a, b, w);
+		}
+		if (by_rows) {                          /* outside the area: ignored */
+			uint8_t w[2] = { 0, 0 };
+			kdc_rows_put(k[1], r.y - 1, 1, a, b, w);
+			kdc_rows_put(k[1], r.y + r.h - 1, 2, a, b, w);
+		}
+		for (int i = 0; i < 2; i++) {
+			if (!i || !by_rows) memcpy(kdc_frame_begin(k[i], 0), img, (size_t)W * H);
+			kdc_frame_publish(k[i], &r, 1);
+		}
+		for (int i = 0; i < 2; i++) CHECK(kdc_flush(k[i], 3000) == 0);
+		CHECK(count_diff(kdc_sim_optical(k[1]), kdc_sim_optical(k[0]), (size_t)W * H, 0) == 0);
+	}
+	for (int i = 0; i < 2; i++) {
+		CHECK(kdc_sim_violations(k[i]) == 0);
+		kdc_close(k[i]);
+	}
+	free(img);
+	printf("stream: frames drawn by rows match\n");
+}
+
 static void test_stream_turn_back(void)
 {
 	/* Players report the whole picture as damaged; only real changes count. */
@@ -1238,6 +1431,12 @@ int main(int argc, char **argv)
 	test_stream_repaint();
 	test_stream_room();
 	test_stream_late();
+	test_stream_counts();
+	test_stream_uneven();
+	test_stream_burst(0);
+	test_stream_burst(1);
+	test_stream_rows(0);
+	test_stream_rows(1);
 	test_stream_wrap();
 	if (failures) {
 		printf("%d check(s) FAILED\n", failures);

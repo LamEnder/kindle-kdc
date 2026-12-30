@@ -74,7 +74,8 @@ typedef struct {
 	uint8_t *t_want;            /* tile has pending pixels or new targets */
 	uint8_t *t_flip;            /* tile has flips in the planned step */
 	uint8_t *t_mid;             /* tile has pixels partway */
-	uint8_t thr[8][8];          /* dither thresholds */
+	uint8_t thr[64][64];        /* dither thresholds, by row and column & 63 */
+	uint8_t thr_video[64][64];  /* the same for 16..235 video levels */
 	int n_want;
 
 	/* Hold filter: targets of the last few frames, see kdc_stream_hold. */
@@ -82,6 +83,8 @@ typedef struct {
 	double *past_t;             /* [slot], when due */
 	int past_n, past_new;       /* valid slots, slot of the current frame */
 	int nslots, ahead_n;        /* all slots; frames after the current one */
+	unsigned moved;             /* frames that became current so far */
+	int changed;                /* the current one brought new targets */
 	int held;                   /* some target still differs from the newest frame */
 	int n_ready;                /* tiles with pixels only this kind of step left out */
 	int n_mid;                  /* tiles with unsettled pixels */
@@ -102,6 +105,9 @@ typedef struct {
 int kdc_stream_init(kdc_stream_t *s, int w, int h, int inverted, int pieces);
 void kdc_stream_free(kdc_stream_t *s);
 
+/* Blue noise instead of the 8x8 pattern. Before the first frame. */
+void kdc_stream_fine(kdc_stream_t *s);
+
 /* Takes new targets from frame for the tiles flagged (1) in damage. Tiles where
  * no pixel's target changes stay as they were, so generous damage is cheap. */
 void kdc_stream_take(kdc_stream_t *s, const uint8_t *frame, const uint8_t *damage);
@@ -116,6 +122,18 @@ int kdc_stream_ahead(kdc_stream_t *s, int n);
 
 /* Queues a frame that is due at t (ms, not before the previous one's). */
 void kdc_stream_push(kdc_stream_t *s, const uint8_t *frame, const uint8_t *damage, double t);
+
+/* The same for a frame already turned into targets, laid out as [tile][row]. */
+void kdc_stream_push_bits(kdc_stream_t *s, uint32_t (*bits)[KDC_TILE], const uint8_t *damage, double t);
+
+/* Makes the tiles that x..x+w-1 touches in the tile row of y white. */
+void kdc_stream_white(const kdc_stream_t *s, uint32_t (*bits)[KDC_TILE], int y, int x, int w);
+
+/* Targets for n rows of such a frame from y on: w pixels from x on, each
+ * (a * (256 - weight[row]) + b * weight[row] + 128) >> 8. video: values are
+ * 16..235 instead of 0..255. The tiles at both ends are filled up with white. */
+void kdc_stream_mix(const kdc_stream_t *s, uint32_t (*bits)[KDC_TILE], int y, int n, int x, int w,
+                    const uint8_t *a, const uint8_t *b, const uint8_t *weight, int video);
 
 /* Moves on to the last frame due by now; targets follow as described for
  * kdc_stream_take_held. */

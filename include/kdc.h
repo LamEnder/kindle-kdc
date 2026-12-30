@@ -61,6 +61,7 @@ typedef struct {
 	 * Adds a little black-only drive. Left out if the stock waveform has no
 	 * suitable transition. */
 	int stream_repaint_ms;
+	int stream_fine_dither;     /* KDC_MODE_STREAM: 1 = blue noise dots, no visible grid */
 
 	/* KDC_MODE_DITHER: scans a pixel is driven after it changes, 1..60.
 	 * 0 (default) = automatic: 18 reference-temperature frames of drive,
@@ -157,6 +158,23 @@ typedef struct {
 	uint64_t piece_scans;       /* KDC_MODE_STREAM: scans made of pieces */
 	int max_inflight;           /* KDC_MODE_STREAM: most updates running at once;
 	                             * avg_scan_ms is then submit -> accepted */
+	/* KDC_MODE_STREAM with stream_hold_ms: what became of the frames whose
+	 * time came (the rest of a queue dropped by stop or skip isn't counted).
+	 * due = shown + same + merged, plus at most one still waiting. */
+	uint64_t frames_due;
+	uint64_t frames_shown;      /* got an update of their own */
+	uint64_t frames_same;       /* changed no pixel after the hold filter */
+	uint64_t frames_merged;     /* overtaken: went out with a later frame */
+	uint64_t frames_late;       /* of the shown: only after the next was due */
+	double avg_show_ms, max_show_ms; /* due -> the panel starts changing */
+	uint64_t frames_blocked;    /* of the merged: planned, but every changed pixel
+	                             * was still being driven; the others came due
+	                             * together, as the loop was busy */
+	uint64_t steps_rest;        /* steps with no frame of their own: left-over pixels */
+	/* avg_show_ms in parts: until planning starts, planning, waiting for the
+	 * driver (and copying), the update call, until the driver accepted it */
+	double show_part_ms[5];
+	double avg_done_wait_ms, max_done_wait_ms; /* completion waits; they block the update call */
 } kdc_stats_t;
 
 enum {
@@ -192,6 +210,20 @@ int kdc_height(const kdc_t *k);
  * published frame; otherwise its content is undefined. */
 uint8_t *kdc_frame_begin(kdc_t *k, int keep);
 
+/* Draws the next frame row by row instead, for scaled video (KDC_MODE_STREAM
+ * with a hold filter or repaint only; anything else returns KDC_ERR_ARG, use
+ * kdc_frame_begin then). The last step of a bilinear scaler and the dither are
+ * done together, without a full gray frame in between.
+ * r is the area to draw. kdc_rows_put sets rows y..y+n-1 of it, all blends of
+ * the same two lines of r->w gray pixels: (a * (256 - weight[i]) +
+ * b * weight[i] + 128) >> 8. More rows per call are cheaper than single ones.
+ * With video_range the levels are 16..235. Once all rows are set,
+ * kdc_frame_publish(_late) with damage r shows the frame. Pixels outside r come
+ * out white where they share a 32x32 tile with it. Afterwards kdc_frame_begin
+ * with keep has no such frame to start from. */
+int kdc_rows_begin(kdc_t *k, const kdc_rect_t *r, int video_range);
+void kdc_rows_put(kdc_t *k, int y, int n, const uint8_t *a, const uint8_t *b, const uint8_t *weight);
+
 /* Hands the frame to the display thread. damage lists the changed areas
  * (NULL/0 = whole frame). Never blocks: an unconsumed older frame is
  * replaced and its damage is merged. */
@@ -201,7 +233,8 @@ int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage);
  * (overlapped mode with the repaint) it is still shown when it should have
  * been, as long as it is less late than the queue is long. Producers should
  * accept up to kdc_slack_ms (0 = no queue): the later frames come, the less
- * the repaint knows about what follows. */
+ * the repaint knows about what follows. Negative = early, up to 50 ms. Evenly
+ * spaced frames matter: two that come due together share one update. */
 int kdc_frame_publish_late(kdc_t *k, const kdc_rect_t *damage, int ndamage, double late_ms);
 double kdc_slack_ms(kdc_t *k);
 

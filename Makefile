@@ -9,7 +9,7 @@ KINDLE_TC ?= $(abspath ../x-tools/arm-kindlehf-linux-gnueabihf/bin)
 CROSS     ?= $(KINDLE_TC)/arm-kindlehf-linux-gnueabihf-
 
 SRC  := src/kdc.c src/kdc_plan.c src/kdc_dev.c src/kdc_wfm.c src/kdc_stream.c
-HDRS := include/kdc.h src/kdc_plan.h src/kdc_dev.h src/kdc_wfm.h src/kdc_stream.h src/mxcfb_pw4.h
+HDRS := include/kdc.h src/kdc_plan.h src/kdc_dev.h src/kdc_wfm.h src/kdc_stream.h src/kdc_noise.h src/mxcfb_pw4.h
 WARN := -Wall -Wextra -Wshadow -Wno-unused-parameter
 BASE := -std=gnu11 -Iinclude -Isrc $(WARN)
 

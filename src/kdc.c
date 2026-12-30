@@ -47,7 +47,11 @@ struct kdc {
 
 	/* frame mailbox: back (producer), mail, front (display thread) */
 	uint8_t *buf[3];
+	uint32_t (*bits[3])[KDC_TILE]; /* KDC_MODE_STREAM: the same as targets, see kdc_rows_begin */
+	int is_bits[3];             /* which of the two holds the frame */
 	uint8_t *dmg[3];            /* per-tile damage flags of each buffer */
+	kdc_rect_t rows;            /* area of the frame being drawn by rows */
+	int rows_video;
 	int back, mail, front, latest, mail_fresh;
 	double mail_t, front_t;     /* when published */
 	uint8_t *thread_dmg;
@@ -69,11 +73,18 @@ struct kdc {
 	 * one fully driven. All under mu. */
 	kdc_stream_t stream;
 	uint32_t sub_seq, acked_seq, done_seq;
+	double open_t, open_ms;     /* current frame, no step yet: as in steps[]; display thread only */
+	double show_sum, part_sum[5];
+	double plan_from, plan_to;  /* of the planned step; display thread only */
+	double done_wait_sum;
+	uint64_t done_waits;
 	double worst_accept;        /* since the last kdc_busy() */
 	struct {
 		uint32_t m[KDC_MAX_BANDS];
 		int n, kind;                /* kdc_step_t */
 		double sent, due;
+		double frame_t, frame_ms;   /* frame it shows first: when due, how long; ms 0 = none */
+		double part[4];         /* show_part_ms without the last */
 	} steps[64];                /* by step & 63 */
 	uint8_t piece_fpt[KDC_PULSE_MAX_TEMPS]; /* frames of a piece, with its tail */
 	int piece_frames;           /* at the current temperature */
@@ -401,6 +412,10 @@ static void publish_stats(kdc_t *k)   /* caller holds mu */
 	k->pub.avg_scan_ms = ring_avg(k->scan_ms, k->scan_n);
 	k->pub.avg_plan_ms = ring_avg(k->plan_ms, k->plan_n);
 	k->pub.active_tiles = k->plan.n_active;
+	for (int i = 0; i < 5; i++)
+		k->pub.show_part_ms[i] = k->st.frames_shown ? k->part_sum[i] / (double)k->st.frames_shown : 0;
+	k->pub.avg_done_wait_ms = k->done_waits ? k->done_wait_sum / (double)k->done_waits : 0;
+	k->pub.avg_show_ms = k->st.frames_shown ? k->show_sum / (double)k->st.frames_shown : 0;
 }
 
 /* Waits for submitted scans to complete. MXCFB_WAIT_FOR_UPDATE_COMPLETE
@@ -434,6 +449,7 @@ static void *waiter_thread(void *arg)
 
 #define EPDC_FRAME_MS 11.8          /* 85 Hz panel scan */
 #define STREAM_MAX_LUTS 48          /* of 63; the driver recycles in batches */
+#define STREAM_BEHIND_MS 100        /* further behind than this, overdue frames are merged */
 #define STREAM_CLEAR_MS 40          /* a full-screen update until accepted */
 
 /* GC16 to the targets. Nothing may be in flight. The working buffer holds
@@ -485,6 +501,15 @@ static void *stream_waiter(void *arg)
 			k->steps[q & 63].due = t + step_drive_ms(k, (kdc_step_t)k->steps[q & 63].kind) +
 			                       (k->dev.sim ? 0 : EPDC_FRAME_MS);
 			ring_add(k->scan_ms, &k->scan_i, &k->scan_n, t - k->steps[q & 63].sent);
+			if (k->steps[q & 63].frame_ms > 0) {
+				double l = t - k->steps[q & 63].frame_t;
+				k->st.frames_shown++;
+				k->st.frames_late += l > k->steps[q & 63].frame_ms;
+				k->show_sum += l;
+				for (int i = 0; i < 4; i++) k->part_sum[i] += k->steps[q & 63].part[i];
+				k->part_sum[4] += t - k->steps[q & 63].sent - k->steps[q & 63].part[3];
+				if (l > k->st.max_show_ms) k->st.max_show_ms = l;
+			}
 			if (t - k->steps[q & 63].sent > k->worst_accept) k->worst_accept = t - k->steps[q & 63].sent;
 			pthread_cond_broadcast(&k->wake);
 		} else if (k->done_seq != k->acked_seq) {
@@ -499,8 +524,13 @@ static void *stream_waiter(void *arg)
 			int n = k->steps[q & 63].n;
 			memcpy(m, k->steps[q & 63].m, sizeof m);
 			pthread_mutex_unlock(&k->mu);
+			double w = now_ms();
 			for (int i = 0; i < n; i++) kdc_dev_wait(&k->dev, m[i]);
+			w = now_ms() - w;
 			pthread_mutex_lock(&k->mu);
+			k->done_wait_sum += w;
+			k->done_waits++;
+			if (w > k->st.max_done_wait_ms) k->st.max_done_wait_ms = w;
 			k->done_seq = q;
 			k->inflight -= n;
 			pthread_cond_broadcast(&k->wake);
@@ -544,12 +574,21 @@ static int stream_send(kdc_t *k, const kdc_rect_t *b, int n, kdc_step_t kind)
 	k->st.scans++;
 	k->st.piece_scans += (uint64_t)pulse;
 	k->st.repaints += kind == KDC_STEP_PUSH;
+	double sent = now_ms();
 	pthread_mutex_lock(&k->mu);
 	uint32_t q = k->sub_seq + 1;
+	k->steps[q & 63].part[0] = k->plan_from - k->open_t;
+	k->steps[q & 63].part[1] = k->plan_to - k->plan_from;
+	k->steps[q & 63].part[2] = t - k->plan_to;
+	k->steps[q & 63].part[3] = sent - t;
+	k->st.steps_rest += kind != KDC_STEP_PUSH && kind != KDC_STEP_ARM && k->open_ms <= 0;
 	memcpy(k->steps[q & 63].m, m, sizeof m);
 	k->steps[q & 63].n = n;
 	k->steps[q & 63].kind = kind;
 	k->steps[q & 63].sent = t;
+	k->steps[q & 63].frame_t = k->open_t;
+	k->steps[q & 63].frame_ms = kind == KDC_STEP_PUSH ? 0 : k->open_ms;
+	if (kind != KDC_STEP_PUSH) k->open_ms = 0;
 	k->sub_seq = q;
 	k->inflight += n;
 	if (k->inflight > k->st.max_inflight) k->st.max_inflight = k->inflight;
@@ -616,6 +655,29 @@ static void stream_wait(kdc_t *k, double t)
 	pthread_cond_timedwait(&k->wake, &k->mu, &ts);
 }
 
+/* Frames became current: m of them, the newest one is what is shown next. */
+static void count_frames(kdc_t *k, unsigned m, int skip)
+{
+	const kdc_stream_t *s = &k->stream;
+	if (!m) return;                     /* also if there is no queue at all */
+	double t = s->past_t[s->past_new], prev = s->past_t[(s->past_new + s->nslots - 1) % s->nslots];
+	int waiting = k->open_ms > 0;
+	k->open_ms = 0;
+	if (skip) {
+		k->st.frames_due -= (uint64_t)waiting;
+		return;
+	}
+	k->st.frames_due += m;
+	k->st.frames_merged += m - 1 + (unsigned)waiting;
+	k->st.frames_blocked += (unsigned)waiting;
+	if (!s->changed) {
+		k->st.frames_same++;
+		return;
+	}
+	k->open_t = t;
+	k->open_ms = t - prev > 1 && t - prev < 1000 ? t - prev : 1000;
+}
+
 /*
  * Display loop for overlapped updates. One step is planned ahead while the
  * driver merges the previous one (that is the bottleneck, not the drive), and
@@ -631,6 +693,7 @@ static void *stream_thread(void *arg)
 	uint32_t plan_done = 0;             /* done_seq the last plan saw */
 	int release = 0;                    /* no newer frame came: stop holding back */
 	uint32_t arm_step = 0;              /* step of the last ARM, then of its PUSH */
+	int owed = 0;                       /* a PUSH went out before the current frame */
 	double repaint_t = now_ms();        /* when the last repaint began */
 	enum { NONE, CLEAN, SEND, PLAN } what;
 
@@ -652,7 +715,7 @@ static void *stream_thread(void *arg)
 			/* Waiting pixels go out with the next queued frame if that is
 			 * near: a step of their own would keep the driver busy past it,
 			 * and the frame after that would find no room. */
-			if (queued && !drain && wake_t - t < STREAM_CLEAR_MS) retry = 0;
+			if (queued && !drain && !owed && wake_t - t < STREAM_CLEAR_MS) retry = 0;
 			/* On stop or skip the queue is dropped except for its last frame. */
 			int skip = queued && !k->mail_fresh && (k->stop || k->skip_req);
 			int due = queued && (skip || t >= wake_t);
@@ -710,13 +773,25 @@ static void *stream_thread(void *arg)
 
 		if (what == PLAN || (what == CLEAN && fresh)) {
 			double t0 = now_ms();
-			if (fresh && k->stream.past)
+			if (fresh && k->is_bits[k->front])
+				kdc_stream_push_bits(&k->stream, k->bits[k->front], k->thread_dmg, k->front_t + ahead);
+			else if (fresh && k->stream.past)
 				kdc_stream_push(&k->stream, k->buf[k->front], k->thread_dmg, k->front_t + ahead);
 			else if (fresh)
 				kdc_stream_take(&k->stream, k->buf[k->front], k->thread_dmg);
+			unsigned moved = k->stream.moved;
 			int queued_only = k->stream.ahead_n && !skip && ahead > 0 && t0 < kdc_stream_next(&k->stream);
-			if (k->stream.ahead_n)
-				kdc_stream_advance(&k->stream, skip ? 1e300 : ahead > 0 ? t0 : k->front_t, hold);
+			if (k->stream.ahead_n) {
+				/* Overdue frames go one at a time, each with its own update:
+				 * the driver is a little faster than the video and catches up. */
+				double upto = skip ? 1e300 : ahead > 0 ? t0 : k->front_t, next = kdc_stream_next(&k->stream);
+				if (!drain && ahead > 0 && next <= t0 && t0 - next < STREAM_BEHIND_MS)
+					upto = owed ? next - 1 : next;
+				kdc_stream_advance(&k->stream, upto, hold);
+			}
+			pthread_mutex_lock(&k->mu);
+			count_frames(k, k->stream.moved - moved, skip);
+			pthread_mutex_unlock(&k->mu);
 			if ((release && !fresh) || what == CLEAN)
 				kdc_stream_release(&k->stream);
 			n = 0;
@@ -732,13 +807,16 @@ static void *stream_thread(void *arg)
 			}
 			/* Same as for retries above: a frame that was only queued now
 			 * is no reason for a step shortly before the next one is due. */
-			int wait = !n && queued_only && !drain && k->stream.ahead_n &&
+			int wait = !n && !owed && queued_only && !drain && k->stream.ahead_n &&
 			           kdc_stream_next(&k->stream) - now_ms() < STREAM_CLEAR_MS;
 			if (!n && !wait) {
 				kind = stream_kind(k, kind);
 				n = kdc_stream_step(&k->stream, step, done, kind, b, k->cfg.max_bands);
 			}
+			owed = n > 0 && kind == KDC_STEP_PUSH && k->open_ms > 0;
 			planned = n > 0;
+			k->plan_from = t0;
+			k->plan_to = now_ms();
 			if (!wait) plan_done = done;
 			k->st.frames_in += (uint64_t)fresh;
 			ring_add(k->plan_ms, &k->plan_i, &k->plan_n, now_ms() - t0);
@@ -1132,6 +1210,7 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 			set_err(k, "out of memory");
 			return KDC_ERR_NOMEM;
 		}
+		if (k->cfg.stream_fine_dither) kdc_stream_fine(&k->stream);
 		/* The mailbox tracks damage per tile; no per-pixel plan is needed. */
 		k->plan.w = k->w;
 		k->plan.h = k->h;
@@ -1319,7 +1398,7 @@ void kdc_close(kdc_t *k)
 	kdc_plan_free(&k->plan);
 	kdc_stream_free(&k->stream);
 	kdc_dev_close(&k->dev);
-	for (int i = 0; i < 3; i++) { free(k->buf[i]); free(k->dmg[i]); }
+	for (int i = 0; i < 3; i++) { free(k->buf[i]); free(k->bits[i]); free(k->dmg[i]); }
 	free(k->thread_dmg);
 	free(k->scratch);
 	pthread_cond_destroy(&k->wake);
@@ -1331,9 +1410,34 @@ void kdc_close(kdc_t *k)
 
 uint8_t *kdc_frame_begin(kdc_t *k, int keep)
 {
+	k->is_bits[k->back] = 0;
 	if (keep && k->latest != k->back)
 		memcpy(k->buf[k->back], k->buf[k->latest], (size_t)k->w * k->h);
 	return k->buf[k->back];
+}
+
+int kdc_rows_begin(kdc_t *k, const kdc_rect_t *r, int video_range)
+{
+	const int b = k->back;
+	if (!k->stream.past || r->x < 0 || r->y < 0 || r->w <= 0 || r->h <= 0 ||
+	    r->x + r->w > k->w || r->y + r->h > k->h)
+		return KDC_ERR_ARG;
+	if (!k->bits[b] && !(k->bits[b] = calloc((size_t)k->plan.ntiles, sizeof *k->bits[b])))
+		return KDC_ERR_NOMEM;
+	k->is_bits[b] = 1;
+	k->rows = *r;
+	k->rows_video = video_range;
+	/* Tiles the area only partly fills: rows above and below it are white. */
+	kdc_stream_white(&k->stream, k->bits[b], r->y, r->x, r->w);
+	kdc_stream_white(&k->stream, k->bits[b], r->y + r->h - 1, r->x, r->w);
+	return KDC_OK;
+}
+
+void kdc_rows_put(kdc_t *k, int y, int n, const uint8_t *a, const uint8_t *b, const uint8_t *weight)
+{
+	const kdc_rect_t *r = &k->rows;
+	if (n > 0 && y >= r->y && y + n <= r->y + r->h)
+		kdc_stream_mix(&k->stream, k->bits[k->back], y, n, r->x, r->w, a, b, weight, k->rows_video);
 }
 
 int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage)
@@ -1349,6 +1453,8 @@ double kdc_slack_ms(kdc_t *k)
 	pthread_mutex_unlock(&k->mu);
 	return r;
 }
+
+#define PUBLISH_EARLY_MS 50.0       /* more is taken for a mistake */
 
 int kdc_frame_publish_late(kdc_t *k, const kdc_rect_t *damage, int ndamage, double late_ms)
 {
@@ -1381,7 +1487,7 @@ int kdc_frame_publish_late(kdc_t *k, const kdc_rect_t *damage, int ndamage, doub
 	k->mail_fresh = 1;
 	/* The queue is sorted by time: never before the previous frame. */
 	double ahead = k->cfg.mode == KDC_MODE_STREAM ? stream_ahead_ms(k) : 0, prev = k->mail_t;
-	k->mail_t = now_ms() - (late_ms <= 0 ? 0 : late_ms < ahead ? late_ms : ahead);
+	k->mail_t = now_ms() - (ahead <= 0 ? 0 : late_ms < -PUBLISH_EARLY_MS ? -PUBLISH_EARLY_MS : late_ms < ahead ? late_ms : ahead);
 	if (k->mail_t < prev) k->mail_t = prev;
 	k->latest = k->mail;
 	int failed = k->failed;

@@ -1,4 +1,5 @@
 #include "kdc_stream.h"
+#include "kdc_noise.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,20 @@
 #endif
 
 #define NBUF (KDC_STREAM_MAX_STEPS + 2)
+
+static void set_dither(kdc_stream_t *s, int fine)
+{
+	for (int y = 0; y < 64; y++)
+		for (int x = 0; x < 64; x++) {
+			s->thr[y][x] = fine ? kdc_noise[y][x] : kdc_dither_threshold(x, y);
+			/* v > thr_video is the same as (v - 16) * 255 / 219 > thr */
+			int v = 16;
+			while (((v - 16) * 255 + 109) / 219 <= s->thr[y][x]) v++;
+			s->thr_video[y][x] = (uint8_t)(v - 1);
+		}
+}
+
+void kdc_stream_fine(kdc_stream_t *s) { set_dither(s, 1); }
 
 int kdc_stream_init(kdc_stream_t *s, int w, int h, int inverted, int pieces)
 {
@@ -37,9 +52,7 @@ int kdc_stream_init(kdc_stream_t *s, int w, int h, int inverted, int pieces)
 		kdc_stream_free(s);
 		return -1;
 	}
-	for (int y = 0; y < 8; y++)
-		for (int x = 0; x < 8; x++)
-			s->thr[y][x] = kdc_dither_threshold(x, y);
+	set_dither(s, 0);
 	/* All white. Bits beyond the right and bottom edge stay 0 for good. */
 	for (int y = 0; y < h; y++)
 		for (int tx = 0; tx < s->tcols; tx++) {
@@ -71,10 +84,10 @@ void kdc_stream_free(kdc_stream_t *s)
 /* ---- bytes <-> bits --------------------------------------------------- */
 
 /* n <= 32 pixels: bit i = src[i] > threshold */
-static uint32_t dither_bits(const uint8_t *src, const uint8_t thr[8], int n)
+static uint32_t dither_bits(const uint8_t *src, const uint8_t *thr, int n)
 {
 	uint32_t b = 0;
-	for (int i = 0; i < n; i++) b |= (uint32_t)(src[i] > thr[i & 7]) << i;
+	for (int i = 0; i < n; i++) b |= (uint32_t)(src[i] > thr[i]) << i;
 	return b;
 }
 
@@ -87,12 +100,12 @@ static void put_bits(uint8_t *dst, uint32_t val, uint32_t odd, uint8_t inv, int 
 #ifdef __ARM_NEON
 static const uint8_t BIT[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
 
-static inline uint32_t dither32(const uint8_t *src, const uint8_t thr[8])
+static inline uint32_t dither32(const uint8_t *src, const uint8_t *thr)
 {
-	uint8x8_t th = vld1_u8(thr), bit = vld1_u8(BIT);
-	uint8x16_t t = vcombine_u8(th, th), m = vcombine_u8(bit, bit);
-	uint8x16_t a = vandq_u8(vcgtq_u8(vld1q_u8(src), t), m);
-	uint8x16_t b = vandq_u8(vcgtq_u8(vld1q_u8(src + 16), t), m);
+	uint8x8_t bit = vld1_u8(BIT);
+	uint8x16_t m = vcombine_u8(bit, bit);
+	uint8x16_t a = vandq_u8(vcgtq_u8(vld1q_u8(src), vld1q_u8(thr)), m);
+	uint8x16_t b = vandq_u8(vcgtq_u8(vld1q_u8(src + 16), vld1q_u8(thr + 16)), m);
 	uint8x8_t p = vpadd_u8(vget_low_u8(a), vget_high_u8(a));
 	uint8x8_t q = vpadd_u8(vget_low_u8(b), vget_high_u8(b));
 	p = vpadd_u8(p, q);
@@ -131,16 +144,16 @@ static void take_targets(kdc_stream_t *s, int ty, const uint8_t *frame, const ui
 	int full = s->w / KDC_TILE, rest = s->w % KDC_TILE;
 	for (int r = 0; r < rows; r++) {
 		const uint8_t *src = frame + (size_t)(y0 + r) * s->w;
-		const uint8_t *thr = s->thr[(y0 + r) & 7];
+		const uint8_t *thr = s->thr[(y0 + r) & 63];
 		for (int tx = 0; tx < full; tx++) {
 			if (!fresh[tx]) continue;
 			__builtin_prefetch(src + tx * KDC_TILE + 256);
-			uint32_t b = dither32(src + tx * KDC_TILE, thr);
+			uint32_t b = dither32(src + tx * KDC_TILE, thr + (tx & 1) * KDC_TILE);
 			want[tx] |= b != t[tx].tgt[r];
 			t[tx].tgt[r] = b;
 		}
 		if (rest && fresh[full]) {
-			uint32_t b = dither_bits(src + full * KDC_TILE, thr, rest);
+			uint32_t b = dither_bits(src + full * KDC_TILE, thr + (full & 1) * KDC_TILE, rest);
 			want[full] |= b != t[full].tgt[r];
 			t[full].tgt[r] = b;
 		}
@@ -174,14 +187,14 @@ static void frame_bits(const kdc_stream_t *s, int ty, const uint8_t *frame, cons
 	int full = s->w / KDC_TILE, rest = s->w % KDC_TILE;
 	for (int r = 0; r < rows; r++) {
 		const uint8_t *src = frame + (size_t)(y0 + r) * s->w;
-		const uint8_t *thr = s->thr[(y0 + r) & 7];
+		const uint8_t *thr = s->thr[(y0 + r) & 63];
 		for (int tx = 0; tx < full; tx++) {
 			if (!fresh[tx]) continue;
 			__builtin_prefetch(src + tx * KDC_TILE + 256);
-			out[tx][r] = dither32(src + tx * KDC_TILE, thr);
+			out[tx][r] = dither32(src + tx * KDC_TILE, thr + (tx & 1) * KDC_TILE);
 		}
 		if (rest && fresh[full])
-			out[full][r] = dither_bits(src + full * KDC_TILE, thr, rest);
+			out[full][r] = dither_bits(src + full * KDC_TILE, thr + (full & 1) * KDC_TILE, rest);
 	}
 }
 
@@ -212,10 +225,12 @@ static void next_slot(kdc_stream_t *s)
 {
 	s->past_new = (s->past_new + 1) % s->nslots;
 	s->ahead_n--;
+	s->moved++;
 	if (s->past_n < KDC_STREAM_PAST) s->past_n++;
 }
 
-void kdc_stream_push(kdc_stream_t *s, const uint8_t *frame, const uint8_t *damage, double t)
+/* The frame comes as bytes or, if frame is NULL, as bits. */
+static void push(kdc_stream_t *s, const uint8_t *frame, uint32_t (*bits)[KDC_TILE], const uint8_t *damage, double t)
 {
 	const size_t nt = (size_t)s->ntiles;
 	if (s->ahead_n > s->nslots - KDC_STREAM_PAST)
@@ -232,9 +247,119 @@ void kdc_stream_push(kdc_stream_t *s, const uint8_t *frame, const uint8_t *damag
 			if (!damage[row + tx])
 				memcpy(out[tx], any ? s->past[(size_t)prev * nt + (size_t)(row + tx)]
 				                    : s->tile[row + tx].tgt, sizeof *out);
+			else if (!frame)
+				memcpy(out[tx], bits[row + tx], sizeof *out);
 			else if (s->h - ty * KDC_TILE < KDC_TILE)
 				memset(out[tx], 0, sizeof *out);    /* rows below the edge */
-		frame_bits(s, ty, frame, damage + row, out);
+		if (frame) frame_bits(s, ty, frame, damage + row, out);
+	}
+}
+
+void kdc_stream_push(kdc_stream_t *s, const uint8_t *frame, const uint8_t *damage, double t)
+{
+	push(s, frame, NULL, damage, t);
+}
+
+void kdc_stream_push_bits(kdc_stream_t *s, uint32_t (*bits)[KDC_TILE], const uint8_t *damage, double t)
+{
+	push(s, NULL, bits, damage, t);
+}
+
+/* 32 pixels of n rows: (a * (256 - w) + b * w + 128) >> 8, then the dither. */
+#ifdef __ARM_NEON
+static inline __attribute__((always_inline))
+void mix32(const uint8_t *a, const uint8_t *b, int n, const uint8_t *w, const uint8_t *const *thr,
+           int odd, uint32_t *const *out, size_t at)
+{
+	uint8x16_t a0 = vld1q_u8(a), a1 = vld1q_u8(a + 16), b0 = vld1q_u8(b), b1 = vld1q_u8(b + 16);
+	uint8x8_t bit8 = vld1_u8(BIT);
+	uint8x16_t bit = vcombine_u8(bit8, bit8);
+	for (int i = 0; i < n; i++) {
+		uint8x16_t v0 = a0, v1 = a1;
+		uint8x16_t t0 = vld1q_u8(thr[i] + odd * KDC_TILE), t1 = vld1q_u8(thr[i] + odd * KDC_TILE + 16);
+		if (w[i]) {                         /* else 256 - w doesn't fit a byte */
+			uint8x8_t x = vdup_n_u8((uint8_t)(256 - w[i])), y = vdup_n_u8(w[i]);
+			uint16x8_t p = vmull_u8(vget_low_u8(a0), x), q = vmull_u8(vget_high_u8(a0), x);
+			uint16x8_t r = vmull_u8(vget_low_u8(a1), x), s = vmull_u8(vget_high_u8(a1), x);
+			p = vmlal_u8(p, vget_low_u8(b0), y);
+			q = vmlal_u8(q, vget_high_u8(b0), y);
+			r = vmlal_u8(r, vget_low_u8(b1), y);
+			s = vmlal_u8(s, vget_high_u8(b1), y);
+			v0 = vcombine_u8(vrshrn_n_u16(p, 8), vrshrn_n_u16(q, 8));
+			v1 = vcombine_u8(vrshrn_n_u16(r, 8), vrshrn_n_u16(s, 8));
+		}
+		v0 = vandq_u8(vcgtq_u8(v0, t0), bit);
+		v1 = vandq_u8(vcgtq_u8(v1, t1), bit);
+		uint8x8_t g = vpadd_u8(vget_low_u8(v0), vget_high_u8(v0));
+		uint8x8_t h = vpadd_u8(vget_low_u8(v1), vget_high_u8(v1));
+		g = vpadd_u8(g, h);
+		g = vpadd_u8(g, g);
+		vst1_lane_u32(out[i] + at, vreinterpret_u32_u8(g), 0);
+	}
+}
+#else
+static inline void mix32(const uint8_t *a, const uint8_t *b, int n, const uint8_t *w, const uint8_t *const *thr,
+                         int odd, uint32_t *const *out, size_t at)
+{
+	uint8_t v[KDC_TILE];
+	for (int i = 0; i < n; i++) {
+		for (int x = 0; x < KDC_TILE; x++)
+			v[x] = (uint8_t)((a[x] * (256 - w[i]) + b[x] * w[i] + 128) >> 8);
+		out[i][at] = dither_bits(v, thr[i] + odd * KDC_TILE, KDC_TILE);
+	}
+}
+#endif
+
+static inline __attribute__((always_inline))
+void mix_rows(const uint8_t *a, const uint8_t *b, int n, const uint8_t *w, const uint8_t *const *thr,
+              uint32_t *const *out, int x, int end, int width)
+{
+	int tx = x / KDC_TILE, at = tx * KDC_TILE;
+	for (; at < end; tx++, at += KDC_TILE) {
+		if (at >= x && at + KDC_TILE <= end) {
+			mix32(a + (at - x), b + (at - x), n, w, thr, tx & 1, out, (size_t)tx * KDC_TILE);
+		} else {                            /* white outside x..end, 0 beyond the panel */
+			uint8_t ea[KDC_TILE] = { 0 }, eb[KDC_TILE] = { 0 };
+			int l = at < x ? x : at, r = at + KDC_TILE < end ? at + KDC_TILE : end;
+			int in = width - at < KDC_TILE ? width - at : KDC_TILE;
+			memset(ea, 255, (size_t)in);
+			memset(eb, 255, (size_t)in);
+			memcpy(ea + (l - at), a + (l - x), (size_t)(r - l));
+			memcpy(eb + (l - at), b + (l - x), (size_t)(r - l));
+			mix32(ea, eb, n, w, thr, tx & 1, out, (size_t)tx * KDC_TILE);
+		}
+	}
+}
+
+void kdc_stream_white(const kdc_stream_t *s, uint32_t (*bits)[KDC_TILE], int y, int x, int w)
+{
+	uint32_t (*out)[KDC_TILE] = bits + y / KDC_TILE * s->tcols;
+	for (int tx = x / KDC_TILE; tx <= (x + w - 1) / KDC_TILE; tx++) {
+		int in = s->w - tx * KDC_TILE;
+		uint32_t row = in < KDC_TILE ? (1u << in) - 1 : ~0u;
+		for (int r = 0; r < KDC_TILE; r++)
+			out[tx][r] = y / KDC_TILE * KDC_TILE + r < s->h ? row : 0;
+	}
+}
+
+void kdc_stream_mix(const kdc_stream_t *s, uint32_t (*bits)[KDC_TILE], int y, int n, int x, int w,
+                    const uint8_t *a, const uint8_t *b, const uint8_t *weight, int video)
+{
+	while (n > 0) {
+		const uint8_t *thr[4];
+		uint32_t *out[4];
+		int m = n < 4 ? n : 4;
+		for (int i = 0; i < m; i++) {
+			thr[i] = (video ? s->thr_video : s->thr)[(y + i) & 63];
+			out[i] = bits[(y + i) / KDC_TILE * s->tcols] + (y + i) % KDC_TILE;
+		}
+		switch (m) {                        /* constant row counts unroll */
+		case 1: mix_rows(a, b, 1, weight, thr, out, x, x + w, s->w); break;
+		case 2: mix_rows(a, b, 2, weight, thr, out, x, x + w, s->w); break;
+		case 3: mix_rows(a, b, 3, weight, thr, out, x, x + w, s->w); break;
+		default: mix_rows(a, b, 4, weight, thr, out, x, x + w, s->w); break;
+		}
+		y += m; n -= m; weight += m;
 	}
 }
 
@@ -258,10 +383,11 @@ void kdc_stream_advance(kdc_stream_t *s, double now, double hold)
 		if (j && s->past_t[s->past_new] - s->past_t[k] > hold - 8) break;
 		slot[n++] = k;
 	}
-	s->held = 0;
+	s->held = s->changed = 0;
 	for (int ti = 0; ti < s->ntiles; ti++) {
 		int r = settle_targets(s, ti, slot, n);
 		s->t_want[ti] |= r & 1;
+		s->changed |= r & 1;
 		s->held |= r >> 1;
 	}
 }
