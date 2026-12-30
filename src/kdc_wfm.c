@@ -1,11 +1,14 @@
+#define _GNU_SOURCE
 #include "kdc_wfm.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define PULSE_BLOCK 192   /* signature size, stored after the slot's block-0 frames */
@@ -381,11 +384,9 @@ int kdc_wfm_find_pulse(const uint8_t *f, size_t len, int slot, kdc_pulse_info_t 
 	return 1;
 }
 
-int kdc_read_file(const char *path, uint8_t **buf, size_t *len)
+/* Reads fd to its end and closes it. */
+static int read_all(int fd, uint8_t **buf, size_t *len)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -1;
 	size_t cap = 1 << 20, n = 0;
 	uint8_t *b = malloc(cap);
 	if (!b) { close(fd); return -1; }
@@ -405,6 +406,112 @@ int kdc_read_file(const char *path, uint8_t **buf, size_t *len)
 		n += (size_t)r;
 	}
 	close(fd);
+	*buf = b;
+	*len = n;
+	return 0;
+}
+
+int kdc_read_file(const char *path, uint8_t **buf, size_t *len)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	return fd < 0 ? -1 : read_all(fd, buf, len);
+}
+
+/* ---- Paperwhite 5 ---------------------------------------------------- */
+
+extern char **environ;
+
+static uint32_t be32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+int kdc_wfm5_parse(const uint8_t *f, size_t len, kdc_wfm5_info_t *o, char *err, size_t errlen)
+{
+	memset(o, 0, sizeof *o);
+	if (len < 0x10C0 || len > KDC_WFM5_SIZE)
+		return fail(err, errlen, "wrong size for a wf_lut file (%zu bytes)", len);
+	const int n = f[0xA2];
+	if (n < 1 || n > KDC_WFM5_ZONES)
+		return fail(err, errlen, "wf_lut: %d temperature ranges", n);
+	for (int z = 1; z < n; z++)
+		if (f[0x80 + z] <= f[0x80 + z - 1])
+			return fail(err, errlen, "wf_lut: temperature ranges are not in order");
+	for (int i = 0; i < 64 && f[i] >= 0x20 && f[i] < 0x7F; i++)
+		o->name[i] = (char)f[i];
+	/* wf_lut_waveform_get_temperature_index() takes the first range that the
+	 * temperature is below, and range 9 if there is none. */
+	o->temps = n + 1;
+	for (int t = 0; t <= n; t++) {
+		const int z = t < n ? t : 9;
+		o->trt[t] = t ? f[0x80 + t - 1] : 0;
+		for (int m = 0; m < KDC_WFM5_MODES; m++) {
+			const uint32_t off = be32(f + 0xC0 + z * 0x40 + 4 * m);
+			const uint32_t bytes = be32(f + 0x8C0 + z * 0x40 + 4 * m);
+			if (off >= 0x10C0 && off <= len && bytes <= len - off && bytes <= 255 * 0x100)
+				o->frames[t][m] = (uint8_t)(bytes / 0x100);
+		}
+	}
+	return 0;
+}
+
+size_t kdc_wfm5_length(const uint8_t *f, size_t len)
+{
+	size_t end = 0x10C0;
+	for (int i = 0; len >= end && i < KDC_WFM5_ZONES * KDC_WFM5_MODES; i++) {
+		const uint32_t off = be32(f + 0xC0 + 4 * i), n = be32(f + 0x8C0 + 4 * i);
+		if (off <= len && n <= len - off && off + n > end) end = off + n;
+	}
+	return end < len ? end : len;
+}
+
+static int gunzip(const char *path, uint8_t **buf, size_t *len)
+{
+	int p[2], st = 0;
+	if (pipe2(p, O_CLOEXEC) < 0)
+		return -1;
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	char *const argv[] = { "gzip", "-dc", (char *)path, NULL };
+	pid_t pid;
+	int e = posix_spawnp(&pid, "gzip", &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	close(p[1]);
+	if (e) { close(p[0]); errno = e; return -1; }
+	int r = read_all(p[0], buf, len);
+	/* The caller compares the size: the status is lost if SIGCHLD is ignored. */
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+	return r;
+}
+
+int kdc_wfm5_read(const char *param, uint8_t **buf, size_t *len, char *err, size_t errlen)
+{
+	uint8_t *b, *u;
+	size_t n, un;
+	char path[256];
+	if (kdc_read_file(param, &b, &n) < 0)
+		return fail(err, errlen, "%s: %s", param, strerror(errno));
+	snprintf(path, sizeof path, "%.*s", (int)(n < 255 ? n : 255), (const char *)b);
+	path[strcspn(path, "\n")] = 0;
+	free(b);
+	if (path[0] != '/')
+		return fail(err, errlen, "%s does not name a file", param);
+	if (kdc_read_file(path, &b, &n) < 0)
+		return fail(err, errlen, "%s: %s", path, strerror(errno));
+	if (n >= 18 && b[0] == 0x1F && b[1] == 0x8B) {
+		const uint32_t size = rd32(b + n - 4);  /* little-endian, like the CPU */
+		free(b);
+		if (gunzip(path, &u, &un) < 0)
+			return fail(err, errlen, "gzip -dc %s: %s", path, strerror(errno));
+		if (un != size) {
+			free(u);
+			return fail(err, errlen, "%s: gzip gave %zu of %u bytes", path, un, size);
+		}
+		b = u;
+		n = un;
+	}
 	*buf = b;
 	*len = n;
 	return 0;

@@ -1,4 +1,4 @@
-/* Framebuffer/EPDC access: the real PW4 driver, or a simulated panel. */
+/* Framebuffer/EPDC access: the real PW4 or PW5 driver, or a simulated panel. */
 #ifndef KDC_DEV_H
 #define KDC_DEV_H
 
@@ -6,8 +6,11 @@
 #include <stdint.h>
 #include "kdc.h"
 
+typedef enum { KDC_HW_PW4, KDC_HW_PW5 } kdc_hw_t;
+
 typedef struct {
 	int sim;
+	kdc_hw_t hw;
 	int sim_temperature;
 	int fd;
 	uint8_t *map;
@@ -50,10 +53,24 @@ int kdc_dev_wait(kdc_dev_t *d, uint32_t marker);
  * completes, and this wait still reads the marker when it wakes up. */
 int kdc_dev_wait_submitted(kdc_dev_t *d, uint32_t marker);
 int kdc_dev_temperature(kdc_dev_t *d, int *celsius);
-/* Overrides the temperature for all updates; TEMP_USE_AMBIENT ends that. */
+/* Overrides the temperature for all updates; TEMP_USE_AMBIENT ends that, also
+ * an override that a killed kdc left behind. */
 int kdc_dev_set_temperature(kdc_dev_t *d, int celsius);
 extern int kdc_dev_sim_override;    /* simulator: 0 = ambient */
 extern int kdc_dev_sim_warm_flash;  /* simulator: GC16 updates sent while overridden */
+
+/* For tests: stands in for ioctl(); the PW5 files kdc reads and writes. */
+extern int (*kdc_dev_ioctl)(int fd, unsigned long req, void *arg);
+extern const char *kdc_dev_pw5_wfm_param; /* holds the path of the loaded waveform */
+extern const char *kdc_dev_pw5_reserved;  /* where the driver keeps it in memory */
+extern const char *kdc_dev_pw5_version;   /* its name, to check what was read */
+extern const char *kdc_dev_mem;
+extern const char *kdc_dev_pw5_note;      /* temperature to go back to */
+
+/* The PW5's loaded waveform: from the driver's memory or, failing that, from
+ * its file, which is usually hidden once the Kindle has started. malloc'd. */
+int kdc_dev_pw5_waveform(uint8_t **buf, size_t *len, char *err, size_t errlen);
+
 int kdc_dev_set_pwrdown(kdc_dev_t *d, int ms);
 int kdc_dev_restore_pwrdown(kdc_dev_t *d);
 

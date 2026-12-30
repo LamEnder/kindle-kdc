@@ -1,10 +1,18 @@
 /*
- * kdc - per-pixel pulse-drive display controller for the Kindle PaperWhite 4.
+ * kdc - fast display updates for Kindle e-ink (Paperwhite 4 and 5).
  *
  * The app draws 8-bit grayscale frames. A display thread turns each frame
- * into per-pixel targets and drives only the pixels that still have to move,
- * a few EPDC frames at a time, with a custom "pulse" waveform (installed with
- * scripts/kdc-pulse.sh). See README.md for the design and the safety notes.
+ * into per-pixel targets and drives only the pixels that have to change:
+ *
+ * - KDC_MODE_STREAM, the overlapped mode, for video: black and white with the
+ *   Kindle's own waveform. New updates start while earlier ones still run.
+ *   Nothing to install.
+ * - KDC_MODE_DITHER and KDC_MODE_GRAY4, the pulse modes, PW4 only: a few EPDC
+ *   frames at a time with a custom "pulse" waveform, installed with
+ *   scripts/kdc-pulse.sh.
+ *
+ * kdc_config_default() selects KDC_MODE_DITHER. See README.md for the design
+ * and the safety notes.
  *
  * Thread safety: kdc_frame_begin/kdc_frame_publish are for one producer
  * thread. The other calls may come from any thread.
@@ -59,7 +67,8 @@ typedef struct {
 	 * about a second of look-ahead: frames are shown that much later, which
 	 * kdc_lead_ms() includes, so that only pixels that stay black are used.
 	 * Adds a little black-only drive. Left out if the stock waveform has no
-	 * suitable transition. */
+	 * suitable transition. On the PW5 there is no repaint yet; this only makes
+	 * frames queue, which keeps the driver free for the next one. */
 	int stream_repaint_ms;
 	int stream_fine_dither;     /* KDC_MODE_STREAM: 1 = blue noise dots, no visible grid */
 	/* KDC_MODE_STREAM: tone curve, exponent 1 to 3 (0 or 1 = off). Video values

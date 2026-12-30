@@ -92,6 +92,7 @@ struct kdc {
 	int du_frames;
 	int warm_c;                 /* temperature override in use, 0 = none */
 	int repaint;                /* black repaint in use */
+	int queue;                  /* frames are queued without it (PW5) */
 	int skip_req;
 	int inflight;               /* updates (LUTs) not completed yet */
 
@@ -300,13 +301,14 @@ uint64_t kdc_sim_violations(kdc_t *k) { return k->dev.sim_violations; }
  * as is_SW_mitigation_needed(), with a margin, using the panel temperature. */
 static int env_unsafe(kdc_t *k, char *why, size_t n)
 {
-	if (k->dev.sim || k->cfg.min_battery_pct < 0)
+	if (k->dev.sim)
 		return 0;
-	int batt = kdc_battery_pct(), temp = 25;
+	int temp = 25;
 	if (k->warm_c)              /* the driver would report the override */
 		temp = k->st.temperature_c;
 	else if (kdc_dev_temperature(&k->dev, &temp) == 0)
-		k->st.temperature_c = temp;
+		k->st.temperature_c = temp;     /* the drive times depend on it, too */
+	int batt = k->cfg.min_battery_pct < 0 ? -1 : kdc_battery_pct();
 	if (batt < 0)
 		return 0;
 	if (batt < k->cfg.min_battery_pct) {
@@ -454,6 +456,7 @@ static void *waiter_thread(void *arg)
 #define EPDC_FRAME_MS 11.8          /* 85 Hz panel scan */
 #define STREAM_MAX_LUTS 48          /* of 63; the driver recycles in batches */
 #define STREAM_BEHIND_MS 100        /* further behind than this, overdue frames are merged */
+#define STREAM_QUEUE_MS 150         /* PW5: queue without a repaint */
 #define STREAM_CLEAR_MS 40          /* a full-screen update until accepted */
 
 /* GC16 to the targets. Nothing may be in flight. The working buffer holds
@@ -487,7 +490,7 @@ static double step_drive_ms(const kdc_t *k, kdc_step_t kind)
  * drive frame, fits in: both steps may have to wait for a submission. */
 static double stream_ahead_ms(const kdc_t *k)
 {
-	if (!k->repaint) return 0;
+	if (!k->repaint) return k->queue ? STREAM_QUEUE_MS : 0;
 	return step_drive_ms(k, KDC_STEP_ARM) + step_drive_ms(k, KDC_STEP_PUSH) +
 	       (k->dev.sim ? 4 * k->dev.sim_submit_ms + 20 : 170);
 }
@@ -895,6 +898,57 @@ static int probe_repaint(kdc_t *k, const uint8_t *f, size_t len, int slot, int d
 	return 1;
 }
 
+/* The same for the PW5. It has no per-pixel pulses (DU4 has no waveform there),
+ * and its waveform has another format. */
+static int probe_stream_pw5(kdc_t *k)
+{
+	const int mode = k->cfg.stream_wfm == KDC_STREAM_DU ? WAVEFORM_MODE_DU : WAVEFORM_MODE_A2;
+	char err[300];
+	kdc_wfm5_info_t w;
+	uint8_t *f;
+	size_t len;
+	if (k->cfg.stream_split) {
+		set_err(k, "split changes are not available on the PW5");
+		return KDC_ERR_NO_PULSE;
+	}
+	if (mode == WAVEFORM_MODE_DU && k->dev.inverted) {
+		set_err(k, "DU changes are not available in the PW5's night mode; use A2");
+		return KDC_ERR_ARG;     /* the driver picks one of two others */
+	}
+	if (kdc_dev_pw5_waveform(&f, &len, err, sizeof err) < 0) {
+		set_err(k, "loaded waveform: %s", err);
+		return KDC_ERR_IO;
+	}
+	int bad = kdc_wfm5_parse(f, len, &w, err, sizeof err);
+	free(f);
+	if (bad) {
+		set_err(k, "loaded waveform: %s", err);
+		return KDC_ERR_IO;
+	}
+	for (int t = 0; t < w.temps; t++) {
+		if (w.frames[t][mode] < 4) {
+			set_err(k, "unexpected length of waveform mode %d", mode);
+			return KDC_ERR_NO_PULSE;
+		}
+		k->pulse.frames_per_temp[t] = w.frames[t][mode];
+	}
+	memcpy(k->trt, w.trt, (size_t)w.temps);
+	k->wfm.temps = w.temps;
+	k->wfm.trt = k->trt;
+	k->st.stream_pieces = 1;
+	/* An update takes about 20 ms there, whatever its size: at 30 fps there is
+	 * time for one per frame. */
+	k->cfg.max_bands = 1;
+	/* Knowing when the next frame is due keeps leftover pixels from holding up
+	 * the driver then, as with the repaint on the PW4 (see stream_thread). */
+	k->queue = k->cfg.stream_repaint_ms > 0;
+	k->pulse.slot = k->slot = k->st.pulse_slot = mode;
+	/* Looks possible (see docs/pw5-port.md), but isn't written yet. */
+	if (k->cfg.stream_repaint_ms > 0 && k->cfg.verbose)
+		fprintf(stderr, "kdc: no black repaint on the PW5 yet\n");
+	return KDC_OK;
+}
+
 /* Finds the slot the chosen stock waveform resolves to and its drive times,
  * and refuses if a kdc pulse waveform sits in that slot. */
 static int probe_stream(kdc_t *k)
@@ -1208,8 +1262,12 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 		set_err(k, "stream_tone must be 0 to 3");
 		return KDC_ERR_ARG;
 	}
+	if (!stream && k->dev.hw == KDC_HW_PW5) {
+		set_err(k, "the PW5 only has the overlapped mode (KDC_MODE_STREAM) so far");
+		return KDC_ERR_NO_PULSE;
+	}
 	if (!k->dev.sim) {
-		int r = stream ? probe_stream(k) : probe_pulse(k);
+		int r = !stream ? probe_pulse(k) : k->dev.hw == KDC_HW_PW5 ? probe_stream_pw5(k) : probe_stream(k);
 		if (r) return r;
 	} else {
 		k->slot = k->st.pulse_slot = WAVEFORM_MODE_DU4;
@@ -1226,8 +1284,8 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 		k->dev.sim_pieces = k->st.stream_pieces;
 		if (k->dev.sim) k->repaint = k->cfg.stream_repaint_ms > 0;
 		if (kdc_stream_init(&k->stream, k->w, k->h, k->dev.inverted, k->st.stream_pieces) < 0 ||
-		    ((k->cfg.stream_hold_ms || k->repaint) &&
-		     kdc_stream_ahead(&k->stream, k->repaint ? KDC_STREAM_AHEAD : 0) < 0)) {
+		    ((k->cfg.stream_hold_ms || k->repaint || k->queue) &&
+		     kdc_stream_ahead(&k->stream, k->repaint || k->queue ? KDC_STREAM_AHEAD : 0) < 0)) {
 			set_err(k, "out of memory");
 			return KDC_ERR_NOMEM;
 		}

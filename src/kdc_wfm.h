@@ -99,6 +99,32 @@ int kdc_wfm_make_pulse(const uint8_t *in, size_t len, const kdc_pulse_params_t *
 /* 1 if mode `slot` holds a kdc pulse waveform (fills *pi), 0 if not, -1 bad file. */
 int kdc_wfm_find_pulse(const uint8_t *f, size_t len, int slot, kdc_pulse_info_t *pi);
 
+/*
+ * Paperwhite 5 (MediaTek wf_lut): only what timing needs, nothing is patched.
+ * All numbers are big-endian, offsets count from the start of the file:
+ *
+ *   0x80 + z            u8   temperature range z is below this (deg C)
+ *   0xA2                u8   number of ranges
+ *   0xC0 + z*0x40 + 4*m u32  frame data of range z, mode m
+ *   0x8C0 + z*0x40 + 4*m u32 its length, 0x100 bytes per frame
+ */
+#define KDC_WFM5_SIZE (3u << 20)        /* the driver's buffer */
+#define KDC_WFM5_ZONES 32
+#define KDC_WFM5_MODES 16
+
+typedef struct {
+	char name[65];
+	int temps;                      /* entries in trt, ascending, like the PW4's */
+	uint8_t trt[KDC_WFM5_ZONES + 1];    /* lower bounds in deg C */
+	uint8_t frames[KDC_WFM5_ZONES + 1][KDC_WFM5_MODES]; /* 0 = mode unusable there */
+} kdc_wfm5_info_t;
+
+int kdc_wfm5_parse(const uint8_t *f, size_t len, kdc_wfm5_info_t *out, char *err, size_t errlen);
+/* Bytes up to the end of the last frame; the rest of the driver's buffer is unused. */
+size_t kdc_wfm5_length(const uint8_t *f, size_t len);
+/* Reads the file whose path is in the file `param`; gzip or not. malloc'd. */
+int kdc_wfm5_read(const char *param, uint8_t **buf, size_t *len, char *err, size_t errlen);
+
 /* Reads a whole file (e.g. /proc/eink/waveform/data). malloc'd. */
 int kdc_read_file(const char *path, uint8_t **buf, size_t *len);
 

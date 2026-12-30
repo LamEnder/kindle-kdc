@@ -24,6 +24,11 @@
  *   kdc-probe warm     the same moving shapes with the driver told that the panel
  *                      is warmer than it is, which shortens the drive: less
  *                      smear, but does the ink still finish? Tap by tap
+ *   kdc-probe pw5      Paperwhite 5 only, the one test there besides "info":
+ *                      length of a change, whether updates really overlap, and
+ *                      updates per second (about 15 s). "pw5 FILE" also
+ *                      saves a copy of the loaded waveform
+ *
  *   kdc-probe ambient  back to the measured temperature ("warm" does so too)
  *
  * "time", "edges", "grays", "warm", "queue" and "load" need the UI paused (kdc-session.sh pause) and the stock waveform
@@ -62,6 +67,7 @@
 #include "kdc_plan.h"
 #include "font.h"
 #include "mxcfb_pw4.h"
+#include "probe_pw5.h"
 
 #define STRIPES 8
 
@@ -118,6 +124,13 @@ static int info(void)
 	printf("%-18s %ux%u rotate %u, %u bpp, grayscale %u, stride %u, yoffset %u, visual %u\n",
 	       "fb", v.xres, v.yres, v.rotate, v.bits_per_pixel, v.grayscale,
 	       x.line_length, v.yoffset, x.visual);
+	printf("%-18s %.16s\n", "driver", x.id);
+	if (!strncmp(x.id, "hwtcon", 6)) {
+		show_file("waveform file", kdc_dev_pw5_wfm_param);
+		show_file("waveform name", kdc_dev_pw5_version);
+		show_file("driver memory", kdc_dev_pw5_reserved);
+		show_file("driver temp", "/proc/hwtcon/temp");
+	}
 	printf("%-18s %d%%\n", "battery", kdc_battery_pct());
 	close(fd);
 	return 0;
@@ -266,6 +279,48 @@ static int timing(void)
 	kdc_dev_restore_pwrdown(&d);
 	free(save);
 out_close:
+	kdc_dev_close(&d);
+	return r;
+}
+
+/* The other tests talk to the PW4's driver directly. */
+static int is_hwtcon(void)
+{
+	struct fb_fix_screeninfo x;
+	int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+	int r = fd >= 0 && ioctl(fd, FBIOGET_FSCREENINFO, &x) == 0 && !strncmp(x.id, "hwtcon", 6);
+	if (fd >= 0) close(fd);
+	return r;
+}
+
+static int pw5(const char *copy)
+{
+	kdc_dev_t d;
+	pw5_result_t o;
+	uint32_t m;
+	if (open_dev(&d)) return 1;
+	int bat = kdc_battery_pct();
+	printf("battery %d%%\n", bat);
+	if (d.hw != KDC_HW_PW5 || (bat >= 0 && bat <= 50)) {
+		fprintf(stderr, d.hw != KDC_HW_PW5 ? "this is not a Paperwhite 5\n"
+		        : "charge above 50%% first: the driver adds a slow pass at low battery\n");
+		kdc_dev_close(&d);
+		return 1;
+	}
+	size_t n = (size_t)d.stride * d.h;
+	uint8_t *save = malloc(n);
+	if (!save) { kdc_dev_close(&d); return 1; }
+	memcpy(save, d.fb, n);
+	signal(SIGINT, on_sig);
+	signal(SIGTERM, on_sig);
+	signal(SIGHUP, on_sig);
+	kdc_dev_set_pwrdown(&d, 1000);
+	int r = pw5_probe(&d, &o, &stop, copy) < 0;
+	memcpy(d.fb, save, n);
+	if (submit(&d, (kdc_rect_t){ 0, 0, d.w, d.h }, WAVEFORM_MODE_GC16, 1, &m) == 0)
+		kdc_dev_wait(&d, m);
+	kdc_dev_restore_pwrdown(&d);
+	free(save);
 	kdc_dev_close(&d);
 	return r;
 }
@@ -878,6 +933,11 @@ out:
 int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "info")) return info();
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "pw5")) return pw5(argc == 3 ? argv[2] : NULL);
+	if (argc > 1 && !strstr(argv[1], "-sim") && is_hwtcon()) {
+		fprintf(stderr, "on a Paperwhite 5 only \"info\" and \"pw5\" work\n");
+		return 1;
+	}
 	if (argc == 2 && !strcmp(argv[1], "time")) return timing();
 	if (argc == 2 && (!strcmp(argv[1], "queue") || !strcmp(argv[1], "load"))) {
 		signal(SIGINT, on_sig);
@@ -906,6 +966,6 @@ int main(int argc, char **argv)
 	}
 	if (argc == 4 && !strcmp(argv[1], "grays-sim")) return grays(1, argv[2], argv[3]);
 	if (argc == 2 && !strcmp(argv[1], "edges-sim")) return edges(1);
-	fprintf(stderr, "usage: %s info | time | queue | load | warm | ambient | edges | grays A.pgm B.pgm\n", argv[0]);
+	fprintf(stderr, "usage: %s info | pw5 | time | queue | load | warm | ambient | edges | grays A.pgm B.pgm\n", argv[0]);
 	return 2;
 }
