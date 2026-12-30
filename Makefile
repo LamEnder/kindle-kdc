@@ -37,6 +37,7 @@ $(H)/test_host: tests/test_host.c tests/stream_ref.h $(H)/libkdc.a
 
 test: host
 	$(H)/test_host $(WFM)
+	sh tests/test_session.sh
 
 kindle: $(K)/kdc-wfm $(K)/kdc-demo $(K)/kdc-cal $(K)/kdc-bench $(K)/kdc-probe $(K)/libkdc.a
 
