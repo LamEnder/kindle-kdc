@@ -75,6 +75,7 @@ _Static_assert(sizeof(struct mxcfb_update_data) == 80, "mxcfb_update_data ABI");
 #define MXCFB_WAIT_FOR_UPDATE_COMPLETE _IOWR('F', 0x2F, struct mxcfb_update_marker_data)
 #define MXCFB_SET_PWRDOWN_DELAY        _IOW('F', 0x30, int32_t)
 #define MXCFB_GET_PWRDOWN_DELAY        _IOR('F', 0x31, int32_t)
+#define MXCFB_WAIT_FOR_UPDATE_SUBMISSION _IOW('F', 0x37, uint32_t)
 #define MXCFB_GET_TEMPERATURE          _IOR('F', 0x38, int32_t)
 
 #endif

@@ -24,6 +24,15 @@ typedef struct {
 	const uint16_t *sim_next_dark, *sim_next_light; /* curve sim (0..1023 levels) */
 	const uint16_t *sim_next_dark_long, *sim_next_light_long;
 	uint64_t sim_pulses;        /* pixel-pulses applied */
+	/* overlapped-update sim (KDC_MODE_STREAM), real time */
+	int sim_async;
+	int sim_pieces;             /* DU4 pulses per full swing */
+	double sim_submit_ms, sim_drive_ms;
+	uint8_t *sim_wb;            /* working buffer: last accepted value */
+	double *sim_busy;           /* time each pixel's drive ends */
+	struct { double accepted, done; } sim_upd[64];  /* by marker & 63 */
+	uint64_t sim_violations;
+	uint64_t sim_repaints;      /* pixels pushed 0x11 -> 0x00 */
 } kdc_dev_t;
 
 int kdc_dev_open(kdc_dev_t *d, const kdc_config_t *c, char *err, size_t errlen);
@@ -34,6 +43,11 @@ void kdc_dev_close(kdc_dev_t *d);
 int kdc_dev_update(kdc_dev_t *d, kdc_rect_t r, int waveform, int full,
                    uint32_t *marker, int *resolved);
 int kdc_dev_wait(kdc_dev_t *d, uint32_t marker);
+/* Waits until the driver has merged the update into its working buffer; the
+ * framebuffer may change again after that. Only for updates that change
+ * pixels and drive several frames: the driver frees a marker when its update
+ * completes, and this wait still reads the marker when it wakes up. */
+int kdc_dev_wait_submitted(kdc_dev_t *d, uint32_t marker);
 int kdc_dev_temperature(kdc_dev_t *d, int *celsius);
 int kdc_dev_set_pwrdown(kdc_dev_t *d, int ms);
 int kdc_dev_restore_pwrdown(kdc_dev_t *d);

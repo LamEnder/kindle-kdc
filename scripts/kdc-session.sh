@@ -2,7 +2,8 @@
 # Pauses / resumes the Kindle UI around kdc sessions that span several
 # commands (e.g. leaving calibration ladders on screen).
 #
-#   kdc-session.sh pause     SIGSTOP the UI (cvm, awesome), keep screensaver off
+#   kdc-session.sh pause     SIGSTOP the UI (cvm, awesome, status bar), keep
+#                            screensaver off
 #   kdc-session.sh resume    SIGCONT what pause stopped, screensaver back on
 set -eu
 STATE=${KDC_STATE:-/var/local/kdc}
@@ -14,7 +15,9 @@ pause)
 	[ -s "$PIDS" ] && { echo "kdc-session: already paused ($(cat "$PIDS"))"; exit 0; }
 	lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1 || true
 	: > "$PIDS"
-	for name in cvm awesome; do
+	# The status bar redraws on every battery change and clock minute, which
+	# blocks the screen for about half a second.
+	for name in cvm awesome JunoStatusBarDriver; do
 		for p in $(pidof "$name" || true); do
 			kill -STOP "$p" && echo "$p" >> "$PIDS"
 		done

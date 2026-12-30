@@ -25,6 +25,7 @@
 
 #include "kdc_dev.h"
 #include "kdc_plan.h"
+#include "kdc_stream.h"
 #include "kdc_wfm.h"
 #include "mxcfb_pw4.h"
 
@@ -48,6 +49,7 @@ struct kdc {
 	uint8_t *buf[3];
 	uint8_t *dmg[3];            /* per-tile damage flags of each buffer */
 	int back, mail, front, latest, mail_fresh;
+	double mail_t, front_t;     /* when published */
 	uint8_t *thread_dmg;
 
 	pthread_mutex_t mu;
@@ -61,6 +63,25 @@ struct kdc {
 	uint32_t wait_markers[KDC_MAX_BANDS];
 	int wait_n, scan_done, waiter_stop, waiter_started;
 	char err[256];
+
+	/* KDC_MODE_STREAM: steps are numbered from 1. sub_seq = last one sent,
+	 * acked_seq = last one merged into the working buffer, done_seq = last
+	 * one fully driven. All under mu. */
+	kdc_stream_t stream;
+	uint32_t sub_seq, acked_seq, done_seq;
+	double worst_accept;        /* since the last kdc_busy() */
+	struct {
+		uint32_t m[KDC_MAX_BANDS];
+		int n, kind;                /* kdc_step_t */
+		double sent, due;
+	} steps[64];                /* by step & 63 */
+	uint8_t piece_fpt[KDC_PULSE_MAX_TEMPS]; /* frames of a piece, with its tail */
+	int piece_frames;           /* at the current temperature */
+	uint8_t du_fpt[KDC_PULSE_MAX_TEMPS];
+	int du_frames;
+	int repaint;                /* black repaint in use */
+	int skip_req;
+	int inflight;               /* updates (LUTs) not completed yet */
 
 	uint8_t *scratch;           /* w*h, clean images */
 	kdc_stats_t st;             /* written by the display thread only */
@@ -259,6 +280,8 @@ int kdc_height(const kdc_t *k) { return k->h; }
 const char *kdc_last_error(kdc_t *k) { return k->err; }
 const uint8_t *kdc_sim_optical(kdc_t *k) { return k->dev.sim ? k->dev.opt8 : NULL; }
 uint64_t kdc_sim_pulses(kdc_t *k) { return k->dev.sim_pulses; }
+uint64_t kdc_sim_repaints(kdc_t *k) { return k->dev.sim_repaints; }
+uint64_t kdc_sim_violations(kdc_t *k) { return k->dev.sim_violations; }
 
 /* Lab126 enables a pixel pre-processing pass ("SW mitigation") at low battery
  * and low temperature, which would alter the command plane. Same thresholds
@@ -290,6 +313,8 @@ static void update_pulse_frames(kdc_t *k)
 	for (int t = 0; t < k->wfm.temps; t++)
 		if (k->st.temperature_c >= k->trt[t]) idx = t;
 	k->st.pulse_frames = k->pulse.frames_per_temp[idx];
+	k->piece_frames = k->piece_fpt[idx];
+	k->du_frames = k->du_fpt[idx];
 }
 
 /* ---- clean sequence -------------------------------------------------- */
@@ -364,6 +389,7 @@ static int take_frame(kdc_t *k)
 		return 0;
 	int t = k->front; k->front = k->mail; k->mail = t;
 	k->mail_fresh = 0;
+	k->front_t = k->mail_t;
 	memcpy(k->thread_dmg, k->dmg[k->front], (size_t)k->plan.ntiles);
 	memset(k->dmg[k->front], 0, (size_t)k->plan.ntiles);
 	return 1;
@@ -402,6 +428,443 @@ static void *waiter_thread(void *arg)
 	}
 	pthread_mutex_unlock(&k->mu);
 	return NULL;
+}
+
+/* ---- overlapped updates (KDC_MODE_STREAM) ----------------------------- */
+
+#define EPDC_FRAME_MS 11.8          /* 85 Hz panel scan */
+#define STREAM_MAX_LUTS 48          /* of 63; the driver recycles in batches */
+#define STREAM_CLEAR_MS 40          /* a full-screen update until accepted */
+
+/* GC16 to the targets. Nothing may be in flight. The working buffer holds
+ * the same 0x00/0xFF values as the fb throughout, so no sync pass is needed. */
+static int stream_clean(kdc_t *k)
+{
+	kdc_stream_settle(&k->stream, k->sub_seq, k->dev.fb, k->dev.stride);
+	if (submit_wait(k, WAVEFORM_MODE_GC16, 1) < 0)
+		return -1;
+	k->st.cleans++;
+	return 0;
+}
+
+static double step_drive_ms(const kdc_t *k, kdc_step_t kind)
+{
+	const int pulse = kind == KDC_STEP_PIECE || kind == KDC_STEP_MIDS;
+	if (k->dev.sim)
+		return kind == KDC_STEP_PUSH ? 2 * k->dev.sim_drive_ms : k->dev.sim_drive_ms / (pulse ? k->stream.pieces : 1);
+	return (kind == KDC_STEP_PUSH ? k->du_frames : pulse ? k->piece_frames : k->st.pulse_frames) * EPDC_FRAME_MS;
+}
+
+/* How long frames are queued so that a repaint, from planning to its last
+ * drive frame, fits in: both steps may have to wait for a submission. */
+static double stream_ahead_ms(const kdc_t *k)
+{
+	if (!k->repaint) return 0;
+	return step_drive_ms(k, KDC_STEP_ARM) + step_drive_ms(k, KDC_STEP_PUSH) +
+	       (k->dev.sim ? 4 * k->dev.sim_submit_ms + 20 : 170);
+}
+
+/* Tracks submissions and completions. Both waits hold the fb core's lock,
+ * which would stall the next submit, so a completion is only waited for once
+ * it is due by the waveform's length; the wait then just confirms it. */
+static void *stream_waiter(void *arg)
+{
+	kdc_t *k = arg;
+	uint32_t m[KDC_MAX_BANDS];
+	pthread_mutex_lock(&k->mu);
+	for (;;) {
+		if (k->acked_seq != k->sub_seq) {
+			uint32_t q = k->acked_seq + 1;
+			int n = k->steps[q & 63].n;
+			memcpy(m, k->steps[q & 63].m, sizeof m);
+			pthread_mutex_unlock(&k->mu);
+			for (int i = 0; i < n; i++) kdc_dev_wait_submitted(&k->dev, m[i]);
+			double t = now_ms();
+			pthread_mutex_lock(&k->mu);
+			k->acked_seq = q;
+			k->steps[q & 63].due = t + step_drive_ms(k, (kdc_step_t)k->steps[q & 63].kind) +
+			                       (k->dev.sim ? 0 : EPDC_FRAME_MS);
+			ring_add(k->scan_ms, &k->scan_i, &k->scan_n, t - k->steps[q & 63].sent);
+			if (t - k->steps[q & 63].sent > k->worst_accept) k->worst_accept = t - k->steps[q & 63].sent;
+			pthread_cond_broadcast(&k->wake);
+		} else if (k->done_seq != k->acked_seq) {
+			uint32_t q = k->done_seq + 1;
+			double due = k->steps[q & 63].due;
+			if (now_ms() < due) {
+				struct timespec ts = { (time_t)(due / 1e3), 0 };
+				ts.tv_nsec = (long)((due - 1e3 * (double)ts.tv_sec) * 1e6);
+				pthread_cond_timedwait(&k->wcv, &k->mu, &ts);
+				continue;               /* a new submission goes first */
+			}
+			int n = k->steps[q & 63].n;
+			memcpy(m, k->steps[q & 63].m, sizeof m);
+			pthread_mutex_unlock(&k->mu);
+			for (int i = 0; i < n; i++) kdc_dev_wait(&k->dev, m[i]);
+			pthread_mutex_lock(&k->mu);
+			k->done_seq = q;
+			k->inflight -= n;
+			pthread_cond_broadcast(&k->wake);
+		} else if (k->waiter_stop) {
+			break;
+		} else {
+			pthread_cond_wait(&k->wcv, &k->mu);
+		}
+	}
+	pthread_mutex_unlock(&k->mu);
+	return NULL;
+}
+
+/* Copies and sends one planned step. The planner already counts these pixels
+ * as flipped, so a failed ioctl is retried rather than dropped. */
+static int stream_send(kdc_t *k, const kdc_rect_t *b, int n, kdc_step_t kind)
+{
+	const int pulse = kind == KDC_STEP_PIECE || kind == KDC_STEP_MIDS;
+	const int wfm = pulse ? WAVEFORM_MODE_DU4
+	              : kind == KDC_STEP_PUSH || k->cfg.stream_wfm == KDC_STREAM_DU ? WAVEFORM_MODE_DU : WAVEFORM_MODE_A2;
+	uint32_t m[KDC_MAX_BANDS] = { 0 };
+	kdc_stream_copy(&k->stream, k->dev.fb, k->dev.stride);
+	double t = now_ms();
+	for (int i = 0, fails = 0; i < n; ) {
+		if (kdc_dev_update(&k->dev, b[i], wfm, 0, &m[i], NULL) == 0) {
+			k->st.updates++;
+			i++;
+			continue;
+		}
+		int e = errno;
+		k->st.submit_errors++;
+		if (++fails >= 50) {
+			set_err(k, "stopped: update ioctl keeps failing: %s%s", strerror(e),
+			        e == EPERM ? " (EPDC paused or blanked?)" : "");
+			for (int j = 0; j < i; j++) kdc_dev_wait(&k->dev, m[j]);
+			return -1;
+		}
+		struct timespec ts = { 0, 20 * 1000000L };
+		nanosleep(&ts, NULL);
+	}
+	k->st.scans++;
+	k->st.piece_scans += (uint64_t)pulse;
+	k->st.repaints += kind == KDC_STEP_PUSH;
+	pthread_mutex_lock(&k->mu);
+	uint32_t q = k->sub_seq + 1;
+	memcpy(k->steps[q & 63].m, m, sizeof m);
+	k->steps[q & 63].n = n;
+	k->steps[q & 63].kind = kind;
+	k->steps[q & 63].sent = t;
+	k->sub_seq = q;
+	k->inflight += n;
+	if (k->inflight > k->st.max_inflight) k->st.max_inflight = k->inflight;
+	pthread_cond_signal(&k->wcv);
+	pthread_mutex_unlock(&k->mu);
+	return 0;
+}
+
+/* Pieces shorten trails, but each one costs an update, and updates of much of
+ * the screen are slow: the gaps between pieces would then outweigh the gain.
+ * So pieces are for small motion only. Pixels left partway when the motion
+ * grows are finished by extra steps in between (MIDS). */
+static kdc_step_t stream_kind(const kdc_t *k, kdc_step_t last)
+{
+	const kdc_stream_t *s = &k->stream;
+	if (s->pieces == 1)
+		return KDC_STEP_WHOLE;
+	/* A piece must outlast the submission wait (see kdc_dev_wait_submitted):
+	 * below 3 frames (hot panel) stay with whole flips. */
+	int piece_ok = k->dev.sim || k->piece_frames >= 3;
+	if (piece_ok && kdc_stream_work(s) * 4 <= s->ntiles)
+		return KDC_STEP_PIECE;
+	return s->n_mid && last != KDC_STEP_MIDS ? KDC_STEP_MIDS : KDC_STEP_WHOLE;
+}
+
+static double stream_drive_ms(const kdc_t *k)
+{
+	return k->dev.sim ? k->dev.sim_drive_ms : k->st.pulse_frames * EPDC_FRAME_MS;
+}
+
+/* Replaying video on a PC: both this and the lead work best around 170 ms for
+ * the 21-frame change at 13 C. */
+static double stream_hold_ms(const kdc_t *k)
+{
+	return k->cfg.stream_hold_ms >= 0 ? k->cfg.stream_hold_ms : 0.68 * stream_drive_ms(k);
+}
+
+double kdc_lead_ms(kdc_t *k, double frame_ms)
+{
+	if (k->cfg.mode != KDC_MODE_STREAM) return 0;
+	pthread_mutex_lock(&k->mu);
+	double ahead = stream_ahead_ms(k);
+	if (!k->cfg.stream_hold_ms) {
+		pthread_mutex_unlock(&k->mu);
+		return ahead;
+	}
+	double hold = stream_hold_ms(k), lead = 0.68 * stream_drive_ms(k);
+	pthread_mutex_unlock(&k->mu);
+	/* The filter decides when the last frame before the change leaves the
+	 * window: hold rounded up to frames, minus that one. */
+	if (hold > frame_ms && frame_ms > 0) lead += (ceil((hold - 8) / frame_ms) - 1) * frame_ms;
+	return lead + ahead;
+}
+
+/* Waits for a frame, a completion or a request; not beyond t (ms) if t > 0. */
+static void stream_wait(kdc_t *k, double t)
+{
+	if (t <= 0) {
+		pthread_cond_wait(&k->wake, &k->mu);
+		return;
+	}
+	struct timespec ts = { (time_t)(t / 1e3), 0 };
+	ts.tv_nsec = (long)((t - 1e3 * (double)ts.tv_sec) * 1e6);
+	pthread_cond_timedwait(&k->wake, &k->mu, &ts);
+}
+
+/*
+ * Display loop for overlapped updates. One step is planned ahead while the
+ * driver merges the previous one (that is the bottleneck, not the drive), and
+ * goes out as soon as the driver is ready. Pixels still being driven wait in
+ * the planner and are retried whenever a step completes or a frame arrives.
+ */
+static void *stream_thread(void *arg)
+{
+	kdc_t *k = arg;
+	kdc_rect_t b[KDC_MAX_BANDS];
+	int n = 0, planned = 0, unsafe = 0;
+	kdc_step_t kind = KDC_STEP_WHOLE;
+	uint32_t plan_done = 0;             /* done_seq the last plan saw */
+	int release = 0;                    /* no newer frame came: stop holding back */
+	uint32_t arm_step = 0;              /* step of the last ARM, then of its PUSH */
+	double repaint_t = now_ms();        /* when the last repaint began */
+	enum { NONE, CLEAN, SEND, PLAN } what;
+
+	for (;;) {
+		pthread_mutex_lock(&k->mu);
+		for (;;) {
+			int running = k->sub_seq != k->done_seq;
+			int retry = k->stream.n_ready || (k->stream.n_want && k->done_seq != plan_done);
+			/* Before a clean or the end, changes under way are finished
+			 * (no new frames): GC16 must start from settled pixels. */
+			int drain = k->stop || k->clean_req || unsafe;
+			int held = k->stream.held;
+			int queued = k->stream.ahead_n;
+			double t = now_ms(), wake_t = 0;    /* wake_t: next thing due by the clock */
+			double held_until = held ? k->stream.past_t[k->stream.past_new] + stream_hold_ms(k) + 1 : 0;
+			release = held && (drain || (!k->mail_fresh && !queued && t >= held_until));
+			if (queued) wake_t = kdc_stream_next(&k->stream);
+			else if (held) wake_t = held_until;
+			/* Waiting pixels go out with the next queued frame if that is
+			 * near: a step of their own would keep the driver busy past it,
+			 * and the frame after that would find no room. */
+			if (queued && !drain && wake_t - t < STREAM_CLEAR_MS) retry = 0;
+			/* On stop or skip the queue is dropped except for its last frame. */
+			int skip = queued && !k->mail_fresh && (k->stop || k->skip_req);
+			int due = queued && (skip || t >= wake_t);
+			if (!queued && !k->mail_fresh) k->skip_req = 0;
+			/* An armed pixel can't flip, so the push goes out in any case. */
+			int push = k->stream.armed && (int32_t)(k->done_seq - arm_step) >= 0;
+			int arm = 0;
+			if (k->repaint && !drain && !k->stream.armed && k->stream.n_dirty &&
+			    (int32_t)(k->done_seq - arm_step) >= 0) {
+				double at = repaint_t + k->cfg.stream_repaint_ms / (double)KDC_STREAM_PHASES;
+				arm = t >= at;
+				if (wake_t <= 0 || at < wake_t) wake_t = at;
+			}
+			what = NONE;
+			if (k->stop && (k->failed || (!planned && !k->stream.n_want && !held && !queued && !k->stream.armed))) {
+				if (!running) break;
+			} else if (k->failed) {
+				/* Keep consuming frames so producers never block. */
+				take_frame(k);
+				k->clean_req = 0;
+				planned = 0;
+			} else if (planned) {
+				if (k->acked_seq == k->sub_seq && k->inflight + n <= STREAM_MAX_LUTS &&
+				    k->sub_seq - k->done_seq < KDC_STREAM_MAX_STEPS)
+					what = SEND;
+			} else if (drain) {
+				if (retry || held || push || due) what = PLAN;
+				else if (!running && !k->stream.n_want && !k->stream.armed) what = CLEAN;
+			} else if (k->mail_fresh || retry || release || due || push || arm) {
+				what = PLAN;
+			}
+			if (what != NONE) break;
+			if (!running && !planned && !k->clean_req && !k->mail_fresh &&
+			    ((!held && !queued && !k->stream.armed) || k->failed)) {
+				k->idle = 1;
+				publish_stats(k);
+				pthread_cond_broadcast(&k->idle_cv);
+			}
+			stream_wait(k, planned || k->failed ? 0 : wake_t);
+		}
+		k->idle = 0;
+		k->plan.n_active = k->stream.n_want;
+		publish_stats(k);
+		if (what == NONE) {                 /* stopping, nothing running */
+			pthread_mutex_unlock(&k->mu);
+			return NULL;
+		}
+		int drain = k->stop || k->clean_req || unsafe;
+		int fresh = what == CLEAN || (what == PLAN && !drain) ? take_frame(k) : 0;
+		uint32_t step = k->sub_seq + 1, done = k->done_seq;
+		if (what == CLEAN) k->clean_req = 0;
+		int skip = k->stop || k->skip_req;
+		double hold = k->cfg.stream_hold_ms ? stream_hold_ms(k) : 0, ahead = stream_ahead_ms(k);
+		pthread_mutex_unlock(&k->mu);
+
+		if (what == PLAN || (what == CLEAN && fresh)) {
+			double t0 = now_ms();
+			if (fresh && k->stream.past)
+				kdc_stream_push(&k->stream, k->buf[k->front], k->thread_dmg, k->front_t + ahead);
+			else if (fresh)
+				kdc_stream_take(&k->stream, k->buf[k->front], k->thread_dmg);
+			int queued_only = k->stream.ahead_n && !skip && ahead > 0 && t0 < kdc_stream_next(&k->stream);
+			if (k->stream.ahead_n)
+				kdc_stream_advance(&k->stream, skip ? 1e300 : ahead > 0 ? t0 : k->front_t, hold);
+			if ((release && !fresh) || what == CLEAN)
+				kdc_stream_release(&k->stream);
+			n = 0;
+			if (k->stream.armed) {
+				if ((int32_t)(done - arm_step) >= 0) {
+					arm_step = step;
+					n = kdc_stream_step(&k->stream, step, done, kind = KDC_STEP_PUSH, b, k->cfg.max_bands);
+				}
+			} else if (k->repaint && !drain && k->stream.n_dirty && (int32_t)(done - arm_step) >= 0 && t0 >= repaint_t + k->cfg.stream_repaint_ms / (double)KDC_STREAM_PHASES) {
+				repaint_t = t0;
+				n = kdc_stream_step(&k->stream, step, done, kind = KDC_STEP_ARM, b, k->cfg.max_bands);
+				if (k->stream.armed) arm_step = step;
+			}
+			/* Same as for retries above: a frame that was only queued now
+			 * is no reason for a step shortly before the next one is due. */
+			int wait = !n && queued_only && !drain && k->stream.ahead_n &&
+			           kdc_stream_next(&k->stream) - now_ms() < STREAM_CLEAR_MS;
+			if (!n && !wait) {
+				kind = stream_kind(k, kind);
+				n = kdc_stream_step(&k->stream, step, done, kind, b, k->cfg.max_bands);
+			}
+			planned = n > 0;
+			if (!wait) plan_done = done;
+			k->st.frames_in += (uint64_t)fresh;
+			ring_add(k->plan_ms, &k->plan_i, &k->plan_n, now_ms() - t0);
+		}
+		if (what == CLEAN) {
+			planned = 0;
+			if (stream_clean(k) < 0) {
+				set_err(k, "clean failed: %s", strerror(errno));
+				set_failed(k);
+			} else if (unsafe) {
+				set_failed(k);
+			}
+		}
+		if (what != SEND)
+			continue;
+
+		double t = now_ms();
+		if (t - (k->last_env_check.tv_sec * 1e3 + k->last_env_check.tv_nsec / 1e6) > 30000) {
+			char why[128];
+			clock_gettime(CLOCK_MONOTONIC, &k->last_env_check);
+			if (env_unsafe(k, why, sizeof why)) {
+				set_err(k, "stopped: %s", why);
+				unsafe = 1;             /* let the panel finish, clean, stop */
+				continue;
+			}
+			pthread_mutex_lock(&k->mu);
+			update_pulse_frames(k);
+			pthread_mutex_unlock(&k->mu);
+		}
+		if (k->cfg.min_scan_interval_us > 0) {
+			double wait = k->last_submit.tv_sec * 1e3 + k->last_submit.tv_nsec / 1e6 +
+			              k->cfg.min_scan_interval_us / 1e3 - t;
+			if (wait > 0) {
+				struct timespec ts = { (time_t)(wait / 1e3), 0 };
+				ts.tv_nsec = (long)((wait - 1e3 * (double)ts.tv_sec) * 1e6);
+				nanosleep(&ts, NULL);
+			}
+		}
+		clock_gettime(CLOCK_MONOTONIC, &k->last_submit);
+		planned = 0;
+		if (stream_send(k, b, n, kind) < 0)
+			set_failed(k);
+	}
+}
+
+/* Pulses that add up to one stock A2 change: 9 drive frames at 25 C. */
+static int stream_pieces(int install) { return (9 + install / 2) / install; }
+
+/* The repaint relies on two transitions of the stock waveform. Checks them for
+ * every temperature: 0 -> 1 must not drive at all in the slot of the whole
+ * flips, 1 -> 0 must drive, and only black, in the DU slot. */
+static int probe_repaint(kdc_t *k, const uint8_t *f, size_t len, int slot, int du)
+{
+	for (int t = 0; t < k->wfm.temps; t++) {
+		int b, w;
+		uint64_t nf;
+		size_t off;
+		if (kdc_wfm_drive_split(f, len, &k->wfm, slot, t, 0, 1, &b, &w) < 0 || b || w ||
+		    kdc_wfm_drive_split(f, len, &k->wfm, du, t, 1, 0, &b, &w) < 0 || !b || w ||
+		    kdc_wfm_phase(f, len, &k->wfm, du, t, &nf, &off) < 0 || nf < 4 || nf > 255)
+			return 0;
+		k->du_fpt[t] = (uint8_t)nf;
+	}
+	return 1;
+}
+
+/* Finds the slot the chosen stock waveform resolves to and its drive times,
+ * and refuses if a kdc pulse waveform sits in that slot. */
+static int probe_stream(kdc_t *k)
+{
+	const int wfm = k->cfg.stream_wfm == KDC_STREAM_DU ? WAVEFORM_MODE_DU : WAVEFORM_MODE_A2;
+	const kdc_rect_t px = { 0, 0, 1, 1 };   /* unchanged pixel, PARTIAL: no drive */
+	uint32_t m;
+	int slot = -1, du4 = -1, du = -1;
+	if (kdc_dev_update(&k->dev, px, wfm, 0, &m, &slot) < 0 || kdc_dev_wait(&k->dev, m) < 0 ||
+	    kdc_dev_update(&k->dev, px, WAVEFORM_MODE_DU4, 0, &m, &du4) < 0 || kdc_dev_wait(&k->dev, m) < 0 ||
+	    (k->cfg.stream_repaint_ms > 0 &&
+	     (kdc_dev_update(&k->dev, px, WAVEFORM_MODE_DU, 0, &m, &du) < 0 || kdc_dev_wait(&k->dev, m) < 0))) {
+		set_err(k, "probe update failed: %s", strerror(errno));
+		return KDC_ERR_IO;
+	}
+	uint8_t *f;
+	size_t len;
+	char err[128];
+	if (kdc_read_file(WFM_PROC, &f, &len) < 0) {
+		set_err(k, "cannot read %s: %s", WFM_PROC, strerror(errno));
+		return KDC_ERR_IO;
+	}
+	int r = KDC_ERR_NO_PULSE;
+	kdc_pulse_info_t pi;
+	if (kdc_wfm_parse(f, len, &k->wfm, err, sizeof err) < 0) {
+		set_err(k, "loaded waveform: %s", err);
+	} else if (slot <= 0 || slot >= k->wfm.modes || k->wfm.temps > KDC_PULSE_MAX_TEMPS) {
+		set_err(k, "no usable %s waveform (slot %d)", wfm == WAVEFORM_MODE_DU ? "DU" : "A2", slot);
+	} else if (kdc_wfm_find_pulse(f, len, du4, &pi) == 1 && (slot == du4 || slot == pi.long_slot)) {
+		set_err(k, "slot %d holds a kdc pulse waveform; run scripts/kdc-pulse.sh restore", slot);
+	} else if (k->cfg.stream_split && (kdc_wfm_find_pulse(f, len, du4, &pi) != 1 || pi.frames < 2 || pi.frames > 4)) {
+		set_err(k, "split changes need the pulse waveform; run scripts/kdc-pulse.sh install 2 (or 3)");
+	} else {
+		r = KDC_OK;
+		for (int t = 0; t < k->wfm.temps && r == KDC_OK; t++) {
+			uint64_t nf;
+			size_t off;
+			if (kdc_wfm_phase(f, len, &k->wfm, slot, t, &nf, &off) < 0 || nf < 4 || nf > 255) {
+				set_err(k, "unexpected waveform length in slot %d", slot);
+				r = KDC_ERR_NO_PULSE;
+			} else {
+				k->pulse.frames_per_temp[t] = (uint8_t)nf;
+			}
+		}
+		memcpy(k->trt, k->wfm.trt, (size_t)k->wfm.temps);
+		k->wfm.trt = k->trt;
+		if (k->cfg.stream_split) {
+			k->st.stream_pieces = stream_pieces(pi.frames);
+			for (int t = 0; t < k->wfm.temps; t++)
+				k->piece_fpt[t] = (uint8_t)(pi.frames_per_temp[t] + 1);
+		}
+		k->pulse.slot = k->slot = k->st.pulse_slot = slot;
+		if (r == KDC_OK && k->cfg.stream_repaint_ms > 0) {
+			k->repaint = du > 0 && du < k->wfm.modes && probe_repaint(k, f, len, slot, du);
+			if (!k->repaint && k->cfg.verbose)
+				fprintf(stderr, "kdc: no black repaint: the stock waveform has no black-only push\n");
+		}
+	}
+	free(f);
+	return r;
 }
 
 /*
@@ -613,7 +1076,8 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 	if (!k) return KDC_ERR_NOMEM;
 	k->cfg = *cfg;
 	if (k->cfg.budget_black > 60 || k->cfg.budget_white > 60 ||
-	    (k->cfg.mode != KDC_MODE_DITHER && k->cfg.mode != KDC_MODE_GRAY4)) {
+	    (k->cfg.mode != KDC_MODE_DITHER && k->cfg.mode != KDC_MODE_GRAY4 &&
+	     k->cfg.mode != KDC_MODE_STREAM)) {
 		free(k);
 		return KDC_ERR_ARG;
 	}
@@ -624,9 +1088,13 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 				return KDC_ERR_ARG;
 			}
 	pthread_mutex_init(&k->mu, NULL);
-	pthread_cond_init(&k->wake, NULL);
 	pthread_cond_init(&k->idle_cv, NULL);
-	pthread_cond_init(&k->wcv, NULL);
+	pthread_condattr_t ca;              /* the stream waiter uses timed waits */
+	pthread_condattr_init(&ca);
+	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+	pthread_cond_init(&k->wcv, &ca);
+	pthread_cond_init(&k->wake, &ca);
+	pthread_condattr_destroy(&ca);
 	*out = k;   /* so kdc_last_error works on failure; freed by kdc_close */
 
 	char err[200];
@@ -642,8 +1110,9 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 		set_err(k, "refusing to start: %s (set min_battery_pct = -1 to override)", why);
 		return KDC_ERR_BATTERY;
 	}
+	const int stream = k->cfg.mode == KDC_MODE_STREAM;
 	if (!k->dev.sim) {
-		int r = probe_pulse(k);
+		int r = stream ? probe_stream(k) : probe_pulse(k);
 		if (r) return r;
 	} else {
 		k->slot = k->st.pulse_slot = WAVEFORM_MODE_DU4;
@@ -651,6 +1120,26 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 	}
 	update_pulse_frames(k);
 	clock_gettime(CLOCK_MONOTONIC, &k->last_env_check);
+
+	if (stream) {
+		if (!k->cfg.stream_split) k->st.stream_pieces = 1;
+		else if (k->dev.sim) k->st.stream_pieces = stream_pieces(k->cfg.sim_install > 0 ? k->cfg.sim_install : 3);
+		k->dev.sim_pieces = k->st.stream_pieces;
+		if (k->dev.sim) k->repaint = k->cfg.stream_repaint_ms > 0;
+		if (kdc_stream_init(&k->stream, k->w, k->h, k->dev.inverted, k->st.stream_pieces) < 0 ||
+		    ((k->cfg.stream_hold_ms || k->repaint) &&
+		     kdc_stream_ahead(&k->stream, k->repaint ? KDC_STREAM_AHEAD : 0) < 0)) {
+			set_err(k, "out of memory");
+			return KDC_ERR_NOMEM;
+		}
+		/* The mailbox tracks damage per tile; no per-pixel plan is needed. */
+		k->plan.w = k->w;
+		k->plan.h = k->h;
+		k->plan.tcols = k->stream.tcols;
+		k->plan.trows = k->stream.trows;
+		k->plan.ntiles = k->stream.ntiles;
+		goto buffers;
+	}
 
 	/* Match drive to the installed pulse length (kdc-pulse.sh install N). */
 	int ref = k->dev.sim ? 3 : k->pulse.frames;
@@ -756,6 +1245,7 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 			k->dev.sim_next_light_long = k->plan.cfg.next_light_long;
 		}
 	}
+buffers:;
 	size_t n = (size_t)k->w * k->h;
 	for (int i = 0; i < 3; i++) {
 		k->buf[i] = malloc(n);
@@ -771,23 +1261,30 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 	kdc_dev_set_pwrdown(&k->dev, k->cfg.keep_power_ms);
 
 	/* Reference: white screen, model = white. */
-	kdc_plan_reset(&k->plan, k->buf[2]);
-	if (k->cfg.clean_on_open && do_clean(k, 0) < 0) {
+	if (!stream)
+		kdc_plan_reset(&k->plan, k->buf[2]);
+	/* Stream mode needs the refresh: the working buffer must hold what the
+	 * planner thinks it holds, or updates would touch pixels in flight. */
+	if (stream ? stream_clean(k) < 0 : k->cfg.clean_on_open && do_clean(k, 0) < 0) {
 		set_err(k, "initial GC16 refresh failed: %s", strerror(errno));
 		return KDC_ERR_IO;
 	}
 	k->pub = k->st;   /* valid stats before the thread's first snapshot */
-	if (pthread_create(&k->waiter, NULL, waiter_thread, k)) {
+	if (pthread_create(&k->waiter, NULL, stream ? stream_waiter : waiter_thread, k)) {
 		set_err(k, "pthread_create failed");
 		return KDC_ERR_NOMEM;
 	}
 	k->waiter_started = 1;
-	if (pthread_create(&k->thread, NULL, display_thread, k)) {
+	if (pthread_create(&k->thread, NULL, stream ? stream_thread : display_thread, k)) {
 		set_err(k, "pthread_create failed");
 		return KDC_ERR_NOMEM;
 	}
 	k->thread_started = 1;
-	if (k->cfg.verbose)
+	if (k->cfg.verbose && stream)
+		fprintf(stderr, "kdc: %dx%d, overlapped %s updates, slot %d, %d frames per change at %d C\n",
+		        k->w, k->h, k->cfg.stream_wfm == KDC_STREAM_DU ? "DU" : "A2",
+		        k->slot, k->st.pulse_frames, k->st.temperature_c);
+	else if (k->cfg.verbose)
 		fprintf(stderr, "kdc: %dx%d stride %d%s, pulse slot %d, %d frames/scan at %d C\n",
 		        k->w, k->h, k->dev.stride, k->dev.inverted ? " (inverted)" : "",
 		        k->slot, k->st.pulse_frames, k->st.temperature_c);
@@ -805,8 +1302,10 @@ void kdc_close(kdc_t *k)
 		pthread_join(k->thread, NULL);   /* returns after its last scan completed */
 		/* Leave the working buffer and the panel consistent for whatever
 		 * draws next (the Kindle UI computes partial updates from it). */
-		if (k->cfg.clean_on_close && !k->failed)
-			do_clean(k, 1);
+		if (k->cfg.clean_on_close && !k->failed) {
+			if (k->cfg.mode == KDC_MODE_STREAM) stream_clean(k);
+			else do_clean(k, 1);
+		}
 	}
 	if (k->waiter_started) {
 		pthread_mutex_lock(&k->mu);
@@ -818,6 +1317,7 @@ void kdc_close(kdc_t *k)
 	if (k->dev.map || k->dev.sim)
 		kdc_dev_restore_pwrdown(&k->dev);
 	kdc_plan_free(&k->plan);
+	kdc_stream_free(&k->stream);
 	kdc_dev_close(&k->dev);
 	for (int i = 0; i < 3; i++) { free(k->buf[i]); free(k->dmg[i]); }
 	free(k->thread_dmg);
@@ -865,6 +1365,7 @@ int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage)
 	int t = k->back; k->back = k->mail; k->mail = t;
 	memset(k->dmg[k->back], 0, (size_t)k->plan.ntiles);
 	k->mail_fresh = 1;
+	k->mail_t = now_ms();
 	k->latest = k->mail;
 	int failed = k->failed;
 	pthread_cond_signal(&k->wake);
@@ -878,6 +1379,24 @@ int kdc_frame_pending(kdc_t *k)
 	int r = k->mail_fresh;
 	pthread_mutex_unlock(&k->mu);
 	return r;
+}
+
+void kdc_busy(kdc_t *k, double *busy_ms, double *worst_ms, int *updates)
+{
+	pthread_mutex_lock(&k->mu);
+	*busy_ms = k->acked_seq != k->sub_seq ? now_ms() - k->steps[k->sub_seq & 63].sent : 0;
+	*worst_ms = k->worst_accept;
+	*updates = k->inflight;
+	k->worst_accept = 0;
+	pthread_mutex_unlock(&k->mu);
+}
+
+void kdc_skip(kdc_t *k)
+{
+	pthread_mutex_lock(&k->mu);
+	k->skip_req = 1;
+	pthread_cond_signal(&k->wake);
+	pthread_mutex_unlock(&k->mu);
 }
 
 int kdc_clean(kdc_t *k)

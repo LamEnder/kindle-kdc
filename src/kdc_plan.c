@@ -486,14 +486,14 @@ static int model_span(const kdc_plan_t *p, size_t o, int n, uint8_t *restrict ou
 typedef struct { int r0, r1, c0, c1; } tband_t;
 
 
-static int make_bands(const kdc_plan_t *p, tband_t *b, int max_bands)
+static int make_bands(const uint8_t *tiles, int tcols, int trows, tband_t *b, int max_bands, long slack)
 {
 	int n = 0, open = 0;
 	int gap = 0;
-	for (int ty = 0; ty < p->trows; ty++) {
+	for (int ty = 0; ty < trows; ty++) {
 		int c0 = -1, c1 = -1;
-		const uint8_t *row = p->t_active + ty * p->tcols;
-		for (int tx = 0; tx < p->tcols; tx++)
+		const uint8_t *row = tiles + ty * tcols;
+		for (int tx = 0; tx < tcols; tx++)
 			if (row[tx]) { if (c0 < 0) c0 = tx; c1 = tx; }
 		if (c0 < 0) {
 			if (open && ++gap > 1) open = 0;
@@ -518,8 +518,9 @@ static int make_bands(const kdc_plan_t *p, tband_t *b, int max_bands)
 		}
 		gap = 0;
 	}
-	/* Merge neighbors with the least extra area until within max_bands. */
-	while (n > max_bands) {
+	/* Merge neighbors with the least extra area until within max_bands, and
+	 * further while a merge adds less than `slack` tiles. */
+	while (n > max_bands || (slack > 0 && n > 1)) {
 		int best = 0;
 		long best_cost = -1;
 		for (int i = 0; i + 1 < n; i++) {
@@ -530,6 +531,7 @@ static int make_bands(const kdc_plan_t *p, tband_t *b, int max_bands)
 			         (long)(b[i + 1].r1 - b[i + 1].r0 + 1) * (b[i + 1].c1 - b[i + 1].c0 + 1);
 			if (best_cost < 0 || u - a < best_cost) { best_cost = u - a; best = i; }
 		}
+		if (n <= max_bands && best_cost >= slack) break;
 		tband_t *x = &b[best], *y = &b[best + 1];
 		x->r1 = y->r1;
 		if (y->c0 < x->c0) x->c0 = y->c0;
@@ -538,6 +540,28 @@ static int make_bands(const kdc_plan_t *p, tband_t *b, int max_bands)
 		n--;
 	}
 	return n;
+}
+
+int kdc_tile_bands(const uint8_t *tiles, int tcols, int trows, int w, int h,
+                   kdc_rect_t *bands, int max_bands, long slack)
+{
+	if (max_bands < 1) max_bands = 1;
+	if (max_bands > KDC_MAX_BANDS) max_bands = KDC_MAX_BANDS;
+	tband_t tb[KDC_MAX_BANDS * 4];
+	int n = make_bands(tiles, tcols, trows, tb, max_bands, slack);
+	for (int i = 0; i < n; i++) {
+		int x0 = tb[i].c0 * KDC_TILE, y0 = tb[i].r0 * KDC_TILE;
+		int x1 = (tb[i].c1 + 1) * KDC_TILE, y1 = (tb[i].r1 + 1) * KDC_TILE;
+		if (x1 > w) x1 = w;
+		if (y1 > h) y1 = h;
+		bands[i] = (kdc_rect_t){ x0, y0, x1 - x0, y1 - y0 };
+	}
+	return n;
+}
+
+uint8_t kdc_dither_threshold(int x, int y)
+{
+	return (uint8_t)(bayer8[(y & 7) * 8 + (x & 7)] * 4 + 2);
 }
 
 int kdc_plan_build(kdc_plan_t *p, kdc_rect_t *bands, int *band_long, int max_bands)
@@ -606,7 +630,7 @@ bands:
 	if (!p->n_active)
 		return 0;
 	tband_t tb[KDC_MAX_BANDS * 4];
-	int n = make_bands(p, tb, max_bands);
+	int n = make_bands(p->t_active, p->tcols, p->trows, tb, max_bands, 0);
 	for (int i = 0; i < n; i++) {
 		int x0 = tb[i].c0 * KDC_TILE, y0 = tb[i].r0 * KDC_TILE;
 		int x1 = (tb[i].c1 + 1) * KDC_TILE, y1 = (tb[i].r1 + 1) * KDC_TILE;

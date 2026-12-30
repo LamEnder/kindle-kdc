@@ -8,8 +8,8 @@
 KINDLE_TC ?= $(abspath ../x-tools/arm-kindlehf-linux-gnueabihf/bin)
 CROSS     ?= $(KINDLE_TC)/arm-kindlehf-linux-gnueabihf-
 
-SRC  := src/kdc.c src/kdc_plan.c src/kdc_dev.c src/kdc_wfm.c
-HDRS := include/kdc.h src/kdc_plan.h src/kdc_dev.h src/kdc_wfm.h src/mxcfb_pw4.h
+SRC  := src/kdc.c src/kdc_plan.c src/kdc_dev.c src/kdc_wfm.c src/kdc_stream.c
+HDRS := include/kdc.h src/kdc_plan.h src/kdc_dev.h src/kdc_wfm.h src/kdc_stream.h src/mxcfb_pw4.h
 WARN := -Wall -Wextra -Wshadow -Wno-unused-parameter
 BASE := -std=gnu11 -Iinclude -Isrc $(WARN)
 
@@ -23,28 +23,28 @@ K := build/kindle
 .PHONY: all host test kindle dist vecreport clean
 all: test
 
-host: $(H)/test_host $(H)/kdc-wfm $(H)/kdc-demo $(H)/kdc-cal $(H)/kdc-bench
+host: $(H)/test_host $(H)/kdc-wfm $(H)/kdc-demo $(H)/kdc-cal $(H)/kdc-bench $(H)/kdc-probe
 
 $(H)/libkdc.a: $(SRC) $(HDRS) | $(H)
 	cd $(H) && $(HOST_CC) $(BASE:-I%=-I$(CURDIR)/%) $(HOST_CFLAGS) -c $(addprefix $(CURDIR)/,$(SRC))
 	ar rcs $@ $(addprefix $(H)/,$(notdir $(SRC:.c=.o)))
 
-$(H)/%: tools/%.c $(H)/libkdc.a
+$(H)/%: tools/%.c tools/font.h tests/stream_ref.h $(H)/libkdc.a
 	$(HOST_CC) $(BASE) $(HOST_CFLAGS) $< $(H)/libkdc.a -lpthread -lm -o $@
 
-$(H)/test_host: tests/test_host.c $(H)/libkdc.a
+$(H)/test_host: tests/test_host.c tests/stream_ref.h $(H)/libkdc.a
 	$(HOST_CC) $(BASE) $(HOST_CFLAGS) $< $(H)/libkdc.a -lpthread -lm -o $@
 
 test: host
 	$(H)/test_host $(WFM)
 
-kindle: $(K)/kdc-wfm $(K)/kdc-demo $(K)/kdc-cal $(K)/kdc-bench $(K)/libkdc.a
+kindle: $(K)/kdc-wfm $(K)/kdc-demo $(K)/kdc-cal $(K)/kdc-bench $(K)/kdc-probe $(K)/libkdc.a
 
 $(K)/libkdc.a: $(SRC) $(HDRS) | $(K)
 	cd $(K) && $(CROSS)gcc $(BASE:-I%=-I$(CURDIR)/%) $(KINDLE_CFLAGS) -c $(addprefix $(CURDIR)/,$(SRC))
 	$(CROSS)ar rcs $@ $(addprefix $(K)/,$(notdir $(SRC:.c=.o)))
 
-$(K)/%: tools/%.c $(K)/libkdc.a
+$(K)/%: tools/%.c tools/font.h tests/stream_ref.h $(K)/libkdc.a
 	$(CROSS)gcc $(BASE) $(KINDLE_CFLAGS) $< $(K)/libkdc.a -static-libgcc -lpthread -lm -o $@
 	$(CROSS)strip $@
 

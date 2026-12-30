@@ -16,6 +16,8 @@
 #include <time.h>
 
 #include "kdc_plan.h"
+#include "kdc_stream.h"
+#include "../tests/stream_ref.h"
 
 static double now_ms(void)
 {
@@ -70,6 +72,37 @@ static void bench(const char *name, kdc_plan_cfg_t *pc, int w, int h, int iters)
 	kdc_plan_free(&p);
 }
 
+/* Overlapped mode: every step takes a new frame; steps complete 8 later. */
+static void bench_stream(int w, int h, int iters, int pieces, int hold)
+{
+	kdc_stream_t s;
+	size_t n = (size_t)w * h;
+	int nf = 8;
+	uint8_t *frames = malloc(n * nf), *fb = malloc(n), *dmg;
+	if (kdc_stream_init(&s, w, h, 0, pieces) < 0 || !frames || !fb) { fprintf(stderr, "init failed\n"); return; }
+	if (hold && kdc_stream_hold(&s) < 0) return;
+	dmg = malloc((size_t)s.ntiles);
+	memset(dmg, 1, (size_t)s.ntiles);
+	for (int i = 0; i < nf; i++) make_frame(frames + n * i, w, h, i);
+	kdc_rect_t b[KDC_MAX_BANDS];
+	double ts = 0, tc = 0;
+	for (int it = 0; it < iters; it++) {
+		uint32_t step = (uint32_t)it + 9;
+		double t0 = now_ms();
+		if (hold) kdc_stream_take_held(&s, frames + n * (it % nf), dmg, it * 42.0, hold);
+		else kdc_stream_take(&s, frames + n * (it % nf), dmg);
+		kdc_stream_step(&s, step, step - 9, KDC_STEP_WHOLE, b, 4);
+		double t1 = now_ms();
+		kdc_stream_copy(&s, fb, w);
+		ts += t1 - t0;
+		tc += now_ms() - t1;
+	}
+	printf("%-28s step %6.2f  copy %5.2f  = %6.2f ms/step\n", hold ? "stream, hold 170 ms" : pieces > 1 ? "stream, split" : "stream",
+	       ts / iters, tc / iters, (ts + tc) / iters);
+	free(frames); free(fb); free(dmg);
+	kdc_stream_free(&s);
+}
+
 int main(int argc, char **argv)
 {
 	int iters = argc > 1 ? atoi(argv[1]) : 40;
@@ -119,5 +152,11 @@ int main(int argc, char **argv)
 
 	pc.levels = 2;
 	bench("dither, state model", &pc, w, h, iters);
+	int bad = stream_ref_check(272, 200, 1, 0, 0, 150, 5) + stream_ref_check(272, 200, 5, 1, 0, 150, 6) +
+	          stream_ref_check(250, 90, 1, 0, 100, 150, 7) + stream_queue_check(250, 90, 60, 8);
+	printf("stream planner check: %s\n", bad ? "FAILED" : "ok");
+	bench_stream(w, h, iters, 1, 0);
+	bench_stream(w, h, iters, 5, 0);
+	bench_stream(w, h, iters, 1, 170);
 	return 0;
 }

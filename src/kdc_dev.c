@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "mxcfb_pw4.h"
@@ -50,6 +51,17 @@ int kdc_dev_open(kdc_dev_t *d, const kdc_config_t *c, char *err, size_t errlen)
 		memset(d->opt8, 0xFF, (size_t)d->w * d->h);
 		d->fb = d->map;
 		d->pulse_step = 1.0f / 6;
+		if (c->mode == KDC_MODE_STREAM) {
+			size_t n = (size_t)d->w * d->h;
+			d->sim_async = 1;
+			d->sim_submit_ms = c->sim_submit_ms > 0 ? c->sim_submit_ms : 2;
+			d->sim_drive_ms = c->sim_drive_ms > 0 ? c->sim_drive_ms : 12;
+			d->sim_wb = malloc(n);
+			d->sim_busy = calloc(n, sizeof *d->sim_busy);
+			if (!d->sim_wb || !d->sim_busy)
+				return fail(err, errlen, "out of memory");
+			memset(d->sim_wb, 0xFF, n);
+		}
 		return 0;
 	}
 
@@ -83,12 +95,74 @@ void kdc_dev_close(kdc_dev_t *d)
 		free(d->map);
 		free(d->opt);
 		free(d->opt8);
+		free(d->sim_wb);
+		free(d->sim_busy);
 	} else {
 		if (d->map) munmap(d->map, d->map_len);
 		if (d->fd >= 0) close(d->fd);
 	}
 	memset(d, 0, sizeof *d);
 	d->fd = -1;
+}
+
+static double sim_now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static void sim_sleep_until(double t)
+{
+	double ms = t - sim_now();
+	if (ms <= 0) return;
+	struct timespec ts = { (time_t)(ms / 1e3), (long)((ms - 1e3 * (long)(ms / 1e3)) * 1e6) };
+	nanosleep(&ts, NULL);
+}
+
+/* A black repaint (see kdc_stream.h) may also go 0x00 -> 0x11 and, with DU,
+ * back, which takes twice as long as an A2 change.
+ * Like the driver: a PARTIAL update claims the pixels that change, a FULL one
+ * all of them, and claiming a pixel that is still being driven is a collision.
+ * Pulses (DU4) move a pixel by one piece; whole flips are only defined between
+ * plain black and white; driving past black or white is an error too. */
+static void sim_apply_async(kdc_dev_t *d, kdc_rect_t r, int waveform, int full)
+{
+	const int pulse = waveform == WAVEFORM_MODE_DU4, P = d->sim_pieces > 1 ? d->sim_pieces : 1;
+	double now = sim_now(), end = now + d->sim_submit_ms + d->sim_drive_ms / (pulse ? P : 1), paint_end = 0;
+	for (int y = r.y; y < r.y + r.h; y++)
+		for (int x = r.x; x < r.x + r.w; x++) {
+			size_t i = (size_t)y * d->w + x;
+			uint8_t v = d->fb[(size_t)y * d->stride + x];
+			if (!full && v == d->sim_wb[i])
+				continue;
+			if (d->sim_busy[i] > now)
+				d->sim_violations++;
+			if (!full && ((v == 0x11 && d->sim_wb[i] == 0 && !pulse) ||
+			              (v == 0 && d->sim_wb[i] == 0x11 && waveform == WAVEFORM_MODE_DU))) {
+				if (d->opt[i] > 0.01f) d->sim_violations++;     /* black only */
+				d->sim_repaints += v == 0;
+				d->sim_wb[i] = v;
+				d->sim_busy[i] = v ? end : end + d->sim_drive_ms;
+				paint_end = d->sim_busy[i];
+				continue;
+			}
+			if (pulse) {
+				int code = v >> 4, dir = code <= 1 ? -1 : code >= 14 ? 1 : 0;
+				d->opt[i] += (float)dir / P;
+				if (!dir || d->opt[i] < -0.01f || d->opt[i] > 1.01f) d->sim_violations++;
+			} else {
+				if (!full && ((v != 0 && v != 0xFF) || (d->sim_wb[i] != 0 && d->sim_wb[i] != 0xFF)))
+					d->sim_violations++;
+				d->opt[i] = v / 255.0f;
+			}
+			d->sim_busy[i] = end;
+			d->sim_wb[i] = v;
+			d->opt8[i] = (uint8_t)(d->opt[i] * 255 + 0.5f);
+			if (!full) d->sim_pulses++;
+		}
+	d->sim_upd[d->marker & 63].accepted = now + d->sim_submit_ms;
+	d->sim_upd[d->marker & 63].done = paint_end > end ? paint_end : end;
 }
 
 static void sim_apply(kdc_dev_t *d, kdc_rect_t r, int waveform, int full)
@@ -138,7 +212,8 @@ int kdc_dev_update(kdc_dev_t *d, kdc_rect_t r, int waveform, int full,
 		d->marker = 1;
 	if (marker) *marker = d->marker;
 	if (d->sim) {
-		sim_apply(d, r, waveform, full);
+		if (d->sim_async) sim_apply_async(d, r, waveform, full);
+		else sim_apply(d, r, waveform, full);
 		if (resolved) *resolved = waveform;
 		return 0;
 	}
@@ -163,12 +238,28 @@ int kdc_dev_update(kdc_dev_t *d, kdc_rect_t r, int waveform, int full,
 
 int kdc_dev_wait(kdc_dev_t *d, uint32_t marker)
 {
-	if (d->sim)
+	if (d->sim) {
+		if (d->sim_async) sim_sleep_until(d->sim_upd[marker & 63].done);
 		return 0;
+	}
 	struct mxcfb_update_marker_data m = { marker, 0 };
 	/* Note: the fb core holds fb_info->lock for the whole wait, so only the
 	 * display thread may call this. */
 	return xioctl(d->fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &m) < 0 ? -1 : 0;
+}
+
+int kdc_dev_wait_submitted(kdc_dev_t *d, uint32_t marker)
+{
+	if (d->sim) {
+		if (!d->sim_async) return 0;
+		sim_sleep_until(d->sim_upd[marker & 63].accepted);
+		/* The fb must not have changed while the driver was reading it. */
+		for (int y = 0; y < d->h; y++)
+			for (int x = 0; x < d->w; x++)
+				d->sim_violations += d->fb[(size_t)y * d->stride + x] != d->sim_wb[(size_t)y * d->w + x];
+		return 0;
+	}
+	return xioctl(d->fd, MXCFB_WAIT_FOR_UPDATE_SUBMISSION, &marker) < 0 ? -1 : 0;
 }
 
 int kdc_dev_temperature(kdc_dev_t *d, int *celsius)

@@ -117,4 +117,12 @@ void kdc_plan_commit(kdc_plan_t *p);
  * (used to sync the EPDC working buffer without driving). */
 void kdc_plan_render(const kdc_plan_t *p, int kind, uint8_t *out, int stride);
 
+/* Update rects (at most max_bands, 1..KDC_MAX_BANDS) covering flagged tiles.
+ * Rects are also merged while that adds less than `slack` tiles of area. */
+int kdc_tile_bands(const uint8_t *tiles, int tcols, int trows, int w, int h,
+                   kdc_rect_t *bands, int max_bands, long slack);
+
+/* 8x8 ordered-dither threshold: white where value > threshold. */
+uint8_t kdc_dither_threshold(int x, int y);
+
 #endif

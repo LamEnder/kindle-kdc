@@ -83,6 +83,10 @@ int kdc_wfm_phase(const uint8_t *f, size_t len, const kdc_wfm_info_t *wi,
 int kdc_wfm_drive_frames(const uint8_t *f, size_t len, const kdc_wfm_info_t *wi,
                          int mode, int temp, int old4, int new4);
 
+/* Counts frames of the old->new transition by drive: black (1) and white (2). */
+int kdc_wfm_drive_split(const uint8_t *f, size_t len, const kdc_wfm_info_t *wi, int mode, int temp,
+                        int old4, int new4, int *black, int *white);
+
 /* Temperature range index containing temp_c. */
 int kdc_wfm_temp_index(const kdc_wfm_info_t *wi, int temp_c);
 

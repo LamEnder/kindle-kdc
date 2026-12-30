@@ -28,11 +28,39 @@ typedef struct {
 typedef enum {
 	KDC_MODE_DITHER = 0, /* 1-bit ordered dither, pulse budgets (InkBoy "dithered") */
 	KDC_MODE_GRAY4 = 1,  /* 4 shades by partial doses (InkBoy "grayscale") */
+	KDC_MODE_STREAM = 2, /* 1-bit ordered dither, overlapped stock-waveform updates:
+	                      * the highest frame rate. Needs the STOCK waveform. */
 } kdc_mode_t;
+
+typedef enum {
+	KDC_STREAM_A2 = 0,   /* shortest change (10 frames at 25 C) */
+	KDC_STREAM_DU = 1,   /* about twice as long, deeper black */
+} kdc_stream_wfm_t;
 
 typedef struct {
 	const char *fb_path;        /* "/dev/fb0" */
 	kdc_mode_t mode;
+	kdc_stream_wfm_t stream_wfm; /* KDC_MODE_STREAM only */
+	/* KDC_MODE_STREAM: while little of the screen changes, make each change of
+	 * short pulses so pixels can turn back partway (shorter trails). Needs
+	 * the pulse waveform, kdc-pulse.sh install 2 (5 pieces, the
+	 * shortest trail by eye) or 3 (3 pieces).
+	 * Large changes still use whole stock flips. Not for video: pixels that
+	 * turn back partway get no full push and leave marks. */
+	int stream_split;
+	/* KDC_MODE_STREAM, for video: a change only counts once it has lasted
+	 * this many ms (0 = off, < 0 = matched to the waveform). Briefer ones are
+	 * skipped; shown, they would leave slivers behind. Publish frames early
+	 * by kdc_lead_ms() to make up for the delay. */
+	int stream_hold_ms;
+	/* KDC_MODE_STREAM, for video: evens out black areas, which otherwise keep
+	 * pale outlines of earlier shapes, at most this often (ms, 0 = off), a
+	 * quarter of the pixels at a time so that it doesn't show. Needs
+	 * about a second of look-ahead: frames are shown that much later, which
+	 * kdc_lead_ms() includes, so that only pixels that stay black are used.
+	 * Adds a little black-only drive. Left out if the stock waveform has no
+	 * suitable transition. */
+	int stream_repaint_ms;
 
 	/* KDC_MODE_DITHER: scans a pixel is driven after it changes, 1..60.
 	 * 0 (default) = automatic: 18 reference-temperature frames of drive,
@@ -101,6 +129,8 @@ typedef struct {
 	/* Host testing: no /dev/fb0, a simulated panel instead. */
 	int sim;
 	int sim_width, sim_height;
+	int sim_install;            /* KDC_MODE_STREAM split: N of "install N" (3) */
+	double sim_submit_ms, sim_drive_ms; /* KDC_MODE_STREAM panel timing */
 } kdc_config_t;
 
 typedef struct {
@@ -122,6 +152,11 @@ typedef struct {
 	int history;                /* 1 = route (history) corrections in use */
 	uint64_t long_updates;      /* updates sent with the long slot */
 	int temperature_c;
+	uint64_t repaints;          /* KDC_MODE_STREAM: black repaints, quarters */
+	int stream_pieces;          /* KDC_MODE_STREAM: pulses per split change, 1 = no split */
+	uint64_t piece_scans;       /* KDC_MODE_STREAM: scans made of pieces */
+	int max_inflight;           /* KDC_MODE_STREAM: most updates running at once;
+	                             * avg_scan_ms is then submit -> accepted */
 } kdc_stats_t;
 
 enum {
@@ -168,6 +203,15 @@ int kdc_frame_publish(kdc_t *k, const kdc_rect_t *damage, int ndamage);
  * only be replaced. */
 int kdc_frame_pending(kdc_t *k);
 
+/* For diagnosing dropped frames (KDC_MODE_STREAM): how long the driver has
+ * been working on the newest update so far (0 = accepted), the longest it took
+ * for one since the last call, and how many updates are running. */
+void kdc_busy(kdc_t *k, double *busy_ms, double *worst_ms, int *updates);
+
+/* Shows the newest frame at once instead of when it is due (stream_repaint_ms),
+ * dropping the ones queued before it. For pausing. */
+void kdc_skip(kdc_t *k);
+
 /* Full GC16 refresh of the current targets (removes accumulated ghosting).
  * Asynchronous; the display thread runs it before the next scan. */
 int kdc_clean(kdc_t *k);
@@ -176,13 +220,23 @@ int kdc_clean(kdc_t *k);
  * forever. Returns 0, or 1 on timeout. */
 int kdc_flush(kdc_t *k, int timeout_ms);
 
+/* How long before its due time a frame should be published so that changes are
+ * about half done when due (KDC_MODE_STREAM with stream_hold_ms, else 0).
+ * frame_ms = time between frames. Follows the panel temperature. */
+double kdc_lead_ms(kdc_t *k, double frame_ms);
+
 void kdc_get_stats(kdc_t *k, kdc_stats_t *s);
 const char *kdc_last_error(kdc_t *k);
 
 /* Simulator only: estimated reflectance per pixel, 0..255 (NULL on device). */
 const uint8_t *kdc_sim_optical(kdc_t *k);
+/* Simulator only: pixels repainted black (stream_repaint_ms). */
+uint64_t kdc_sim_repaints(kdc_t *k);
 /* Simulator only: total pixel-pulses the simulated panel received. */
 uint64_t kdc_sim_pulses(kdc_t *k);
+/* Simulator only, KDC_MODE_STREAM: pixels re-driven while in flight, plus
+ * framebuffer writes under a running submission. Must stay 0. */
+uint64_t kdc_sim_violations(kdc_t *k);
 
 #ifdef __cplusplus
 }

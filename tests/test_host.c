@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "kdc.h"
+#include "stream_ref.h"
 #include "kdc_wfm.h"
 
 static int failures;
@@ -815,6 +816,320 @@ static void test_history(void)
 	CHECK(fabs(other - 170) < 12);
 }
 
+/* Overlapped updates. The simulated panel runs in real time and counts every
+ * pixel that is driven again while in flight and every fb write under a
+ * running submission. */
+static int stream_hold, stream_repaint;
+
+static void test_stream(double submit_ms, double drive_ms, int bands, kdc_stream_wfm_t wfm, int split)
+{
+	printf("stream: submit %.0f ms, drive %.0f ms, %d band(s), split %d\n", submit_ms, drive_ms, bands, split);
+	const int W = 257, H = 190;
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = W; c.sim_height = H;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_wfm = wfm;
+	c.stream_split = split > 0;
+	c.stream_hold_ms = stream_hold;
+	c.stream_repaint_ms = stream_repaint;
+	c.sim_install = split;
+	c.max_bands = bands;
+	c.sim_submit_ms = submit_ms;
+	c.sim_drive_ms = drive_ms;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	uint8_t *want = malloc((size_t)W * H);
+	struct timespec pause = { 0, 1000000 };
+	for (int it = 0; it < 500; it++) {
+		uint8_t *f = kdc_frame_begin(k, 1);
+		kdc_rect_t d[3];
+		int n = 1 + (int)(rnd() % 3);
+		for (int j = 0; j < n; j++) {
+			kdc_rect_t r = { (int)(rnd() % W), (int)(rnd() % H), 1 + (int)(rnd() % 90), 1 + (int)(rnd() % 90) };
+			if (split && it % 100 > 20) { r.w = 1 + r.w / 3; r.h = 1 + r.h / 3; }   /* mostly small */
+			if (it % 50 == 0) r = (kdc_rect_t){ 0, 0, W, H };
+			if (r.x + r.w > W) r.w = W - r.x;
+			if (r.y + r.h > H) r.h = H - r.y;
+			for (int y = r.y; y < r.y + r.h; y++)
+				for (int x = r.x; x < r.x + r.w; x++)
+					f[(size_t)y * W + x] = (uint8_t)rnd();
+			d[j] = r;
+		}
+		memcpy(want, f, (size_t)W * H);
+		kdc_frame_publish(k, d, n);
+		if (it % 90 == 89) CHECK(kdc_flush(k, 5000) == 0);
+		if (it % 130 == 129) kdc_clean(k);      /* while updates are running */
+		nanosleep(&pause, NULL);
+	}
+	CHECK(kdc_flush(k, 5000) == 0);
+	kdc_stats_t st;
+	kdc_get_stats(k, &st);
+	uint8_t *got = malloc((size_t)W * H);
+	memcpy(got, kdc_sim_optical(k), (size_t)W * H);
+	/* 8x8 blocks of the dither are checked through a GC16 redraw of the targets */
+	kdc_clean(k);
+	CHECK(kdc_flush(k, 5000) == 0);
+	CHECK(count_diff(kdc_sim_optical(k), got, (size_t)W * H, 0) == 0);
+	int wrong = 0;                              /* extremes don't depend on the dither */
+	for (int i = 0; i < W * H; i++)
+		wrong += (want[i] < 2 && got[i] != 0) || (want[i] > 254 && got[i] != 255);
+	CHECK(wrong == 0);
+	CHECK(kdc_sim_violations(k) == 0);
+	CHECK(st.submit_errors == 0 && st.scans > 0);
+	CHECK(st.max_inflight <= 48);
+	CHECK(stream_repaint ? st.repaints >= 3 : st.repaints == 0);
+	if (split) CHECK(st.piece_scans > 20 && st.piece_scans < st.scans);   /* both kinds */
+	else CHECK(st.piece_scans == 0);
+	if (drive_ms > 4 * submit_ms) CHECK(st.max_inflight >= 3);   /* really overlaps */
+	printf("  %llu steps, up to %d updates at once, %llu frames in, %llu dropped, %llu violations\n",
+	       (unsigned long long)st.scans, st.max_inflight, (unsigned long long)st.frames_in,
+	       (unsigned long long)st.frames_dropped, (unsigned long long)kdc_sim_violations(k));
+	free(want);
+	free(got);
+	kdc_close(k);
+}
+
+/* A pixel sent black and back at once must turn around partway when split,
+ * and must finish the whole change when not. */
+static double turn_back(int split)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 256; c.sim_height = 256;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_split = split;
+	c.sim_install = 2;
+	c.sim_submit_ms = 1;
+	c.sim_drive_ms = 200;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return -1;
+	kdc_rect_t r = { 40, 40, 20, 20 };
+	struct timespec half = { 0, 60 * 1000000L };
+	double t0 = 0;
+	for (int v = 0; v < 2; v++) {
+		uint8_t *f = kdc_frame_begin(k, 1);
+		for (int y = r.y; y < r.y + r.h; y++) memset(f + y * 256 + r.x, v ? 255 : 0, (size_t)r.w);
+		kdc_frame_publish(k, &r, 1);
+		if (!v) nanosleep(&half, NULL);
+		struct timespec t;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		if (v) t0 = t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+	}
+	CHECK(kdc_flush(k, 3000) == 0);
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	CHECK(kdc_sim_optical(k)[50 * 256 + 50] == 255);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6 - t0;
+}
+
+/* With the hold filter a blink is skipped, a lasting change is shown, and the
+ * last frame always arrives although no further frame confirms it. */
+static void test_stream_hold(void)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 256; c.sim_height = 250;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_hold_ms = 120;
+	c.sim_submit_ms = 1;
+	c.sim_drive_ms = 60;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	struct timespec dt = { 0, 30 * 1000000L };
+	kdc_stats_t a, b;
+	for (int i = 0; i < 12; i++) {              /* black for one frame only */
+		memset(kdc_frame_begin(k, 0), i == 5 ? 0 : 255, 256 * 250);
+		kdc_frame_publish(k, NULL, 0);
+		nanosleep(&dt, NULL);
+	}
+	CHECK(kdc_flush(k, 2000) == 0);
+	kdc_get_stats(k, &a);
+	CHECK(a.scans == 0);
+	memset(kdc_frame_begin(k, 0), 0, 256 * 250);
+	kdc_frame_publish(k, NULL, 0);
+	CHECK(kdc_flush(k, 2000) == 0);
+	kdc_get_stats(k, &b);
+	CHECK(b.scans > 0 && kdc_sim_optical(k)[249 * 256 + 200] == 0);
+	memset(kdc_frame_begin(k, 0), 255, 256 * 250);
+	kdc_frame_publish(k, NULL, 0);
+	nanosleep(&dt, NULL);
+	kdc_clean(k);                               /* while the change is held back */
+	CHECK(kdc_flush(k, 2000) == 0);
+	CHECK(kdc_sim_optical(k)[249 * 256 + 200] == 255);
+	CHECK(kdc_sim_violations(k) == 0);
+	CHECK(kdc_lead_ms(k, 30) > 90 && kdc_lead_ms(k, 30) < 200);
+	kdc_close(k);
+}
+
+/* A black disc that shrinks and grows: every pixel that stays black gets
+ * repainted, none that is about to turn white does, frames come out on time
+ * and skipping the queue shows the newest one at once. */
+static void test_stream_repaint(void)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 256; c.sim_height = 256;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_repaint_ms = 100;
+	c.sim_submit_ms = 1;
+	c.sim_drive_ms = 20;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	double ahead = kdc_lead_ms(k, 30);
+	CHECK(ahead > 60 && ahead < 150);
+	struct timespec dt = { 0, 30 * 1000000L };
+	kdc_stats_t st;
+	memset(kdc_frame_begin(k, 0), 0, 256 * 256);
+	kdc_frame_publish(k, NULL, 0);
+	nanosleep(&dt, NULL);
+	CHECK(kdc_sim_optical(k)[100] == 255);          /* not due yet */
+	CHECK(kdc_flush(k, 2000) == 0);
+	CHECK(kdc_sim_optical(k)[100] == 0);
+	struct timespec q = { 0, 700 * 1000000L };
+	nanosleep(&q, NULL);
+	CHECK(kdc_flush(k, 2000) == 0);
+	kdc_get_stats(k, &st);
+	CHECK(st.repaints == 4);                        /* four quarters, then the picture is clean */
+	CHECK(kdc_sim_repaints(k) == 256 * 256);
+	/* white from the left, one column block per frame: never held up by a repaint */
+	int late = 0;
+	for (int i = 1; i <= 24; i++) {
+		uint8_t *f = kdc_frame_begin(k, 0);
+		for (int y = 0; y < 256; y++) { memset(f + y * 256, 255, (size_t)i * 8); memset(f + y * 256 + i * 8, 0, (size_t)(256 - i * 8)); }
+		kdc_frame_publish(k, NULL, 0);
+		nanosleep(&dt, NULL);
+		kdc_get_stats(k, &st);
+		int shown = i - (int)ceil((ahead + 40) / 30);   /* due, planned and sent by now */
+		if (shown > 0 && kdc_sim_optical(k)[100 * 256 + shown * 8 - 4] != 255) late++;
+	}
+	kdc_get_stats(k, &st);
+	printf("stream: %llu repaints, %d of 24 frames late\n", (unsigned long long)st.repaints, late);
+	CHECK(st.repaints >= 7);
+	CHECK(late <= 2);                               /* a busy PC may delay one */
+	CHECK(kdc_flush(k, 2000) == 0);
+	for (int i = 0; i < 3; i++) {
+		memset(kdc_frame_begin(k, 0), i & 1 ? 0 : 255, 256 * 256);
+		kdc_frame_publish(k, NULL, 0);
+	}
+	kdc_skip(k);
+	struct timespec s10 = { 0, 25 * 1000000L };
+	nanosleep(&s10, NULL);
+	kdc_get_stats(k, &st);                          /* orders this read after the display thread's writes */
+	CHECK(kdc_sim_optical(k)[200 * 256 + 250] == 255);
+	kdc_clean(k);
+	CHECK(kdc_flush(k, 2000) == 0);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+}
+
+static double test_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+
+/* Video with a driver that needs most of a frame per update, and changes that
+ * outlast several frames: pixels that have to wait must go out with the next
+ * frame, not in steps of their own that leave it no room. */
+static void test_stream_room(void)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 128; c.sim_height = 128;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_repaint_ms = 60000;                    /* only for the queue */
+	c.sim_submit_ms = 28;
+	c.sim_drive_ms = 95;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	enum { FRAMES = 40 };
+	uint32_t rnd = 9;
+	int dropped = 0;
+	double t0 = test_ms();
+	for (int i = 0; i < FRAMES; i++) {
+		double left = t0 + i * 42 - test_ms();
+		struct timespec dt = { 0, (long)(left * 1e6) };
+		if (left > 0) nanosleep(&dt, NULL);
+		if (kdc_frame_pending(k)) { dropped++; continue; }
+		uint8_t *f = kdc_frame_begin(k, 0);
+		for (int j = 0; j < 128 * 128; j++) f[j] = ref_rnd(&rnd) & 0x100 ? 255 : 0;
+		kdc_frame_publish(k, NULL, 0);
+	}
+	CHECK(kdc_flush(k, 3000) == 0);
+	kdc_stats_t st;
+	kdc_get_stats(k, &st);
+	printf("stream: slow driver, %d of %d frames dropped, %llu steps\n", dropped, FRAMES, (unsigned long long)st.scans);
+	CHECK(dropped <= 2);                            /* a busy PC may cost one */
+	CHECK(st.scans <= FRAMES + 8);                  /* the last pixels need a few more */
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+}
+
+static void test_stream_turn_back(void)
+{
+	/* Players report the whole picture as damaged; only real changes count. */
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 256; c.sim_height = 256;
+	c.mode = KDC_MODE_STREAM;
+	c.stream_split = 1;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	for (int v = 0; k && v < 6; v++) {
+		uint8_t *f = kdc_frame_begin(k, 1);
+		memset(f + 100 * 256 + 100, v & 1 ? 255 : 0, 20);
+		kdc_frame_publish(k, NULL, 0);
+		CHECK(kdc_flush(k, 3000) == 0);
+	}
+	kdc_stats_t st = { 0 };
+	if (k) kdc_get_stats(k, &st);
+	CHECK(st.scans > 0 && st.piece_scans == st.scans);
+	kdc_close(k);
+
+	double whole = turn_back(0), split = turn_back(1);
+	printf("stream: turning back 60 ms into a 200 ms change: whole %.0f ms, split %.0f ms\n", whole, split);
+	CHECK(split > 0 && split < 0.6 * whole);
+}
+
+/* Unvisited pixels must not look busy again when step numbers wrap at 256. */
+static void test_stream_wrap(void)
+{
+	kdc_config_t c;
+	kdc_config_default(&c);
+	c.sim = 1; c.sim_width = 96; c.sim_height = 1448;
+	c.mode = KDC_MODE_STREAM;
+	c.sim_submit_ms = 0.2;
+	c.sim_drive_ms = 0.5;
+	kdc_t *k = NULL;
+	CHECK(kdc_open(&k, &c) == KDC_OK);
+	if (!k) return;
+	kdc_rect_t top = { 0, 0, 32, 32 }, low = { 32, 1400, 32, 32 };
+	int late = 0;
+	for (int it = 0; it < 600; it++) {
+		int probe = it % 255 == 254;            /* touch the lower tile rarely */
+		kdc_rect_t r = probe ? low : top;
+		uint8_t *f = kdc_frame_begin(k, 1);
+		uint8_t v = f[(size_t)r.y * 96 + r.x] ? 0 : 255;
+		for (int y = r.y; y < r.y + r.h; y++) memset(f + (size_t)y * 96 + r.x, v, (size_t)r.w);
+		kdc_frame_publish(k, &r, 1);
+		if (kdc_flush(k, 1000)) late++;
+		if (kdc_sim_optical(k)[(size_t)(r.y + 5) * 96 + r.x + 5] != v) late++;
+	}
+	printf("stream: step-number wrap, %d late flips\n", late);
+	CHECK(late == 0);
+	CHECK(kdc_sim_violations(k) == 0);
+	kdc_close(k);
+}
+
 int main(int argc, char **argv)
 {
 	test_wfm(argc > 1 ? argv[1] : NULL);
@@ -835,6 +1150,31 @@ int main(int argc, char **argv)
 	test_model_dither();
 	test_dual();
 	test_history();
+	for (int pc = 1; pc <= 7; pc++) {
+		int bad = stream_ref_check(pc & 1 ? 145 : 128, 101, pc, pc & 2, pc & 1 ? 0 : 100, 600, 77u + (uint32_t)pc);
+		if (bad) printf("stream planner, %d piece(s): %d wrong steps\n", pc, bad);
+		CHECK(bad == 0);
+	}
+	CHECK(stream_queue_check(145, 101, 400, 5) == 0);
+	test_stream(2, 30, 4, KDC_STREAM_A2, 0);
+	test_stream(1, 60, 1, KDC_STREAM_DU, 0);
+	test_stream(6, 5, 3, KDC_STREAM_A2, 0);
+	test_stream(1, 40, 4, KDC_STREAM_A2, 2);
+	test_stream(2, 30, 2, KDC_STREAM_A2, 3);
+	test_stream(3, 20, 4, KDC_STREAM_A2, 4);
+	test_stream_turn_back();
+	test_stream_hold();
+	stream_hold = 50;
+	test_stream(2, 30, 4, KDC_STREAM_A2, 0);
+	test_stream(1, 40, 4, KDC_STREAM_A2, 2);
+	stream_repaint = 60;
+	test_stream(2, 10, 4, KDC_STREAM_A2, 0);
+	stream_hold = 0;
+	test_stream(1, 15, 2, KDC_STREAM_DU, 0);
+	test_stream(1, 20, 4, KDC_STREAM_A2, 2);
+	test_stream_repaint();
+	test_stream_room();
+	test_stream_wrap();
 	if (failures) {
 		printf("%d check(s) FAILED\n", failures);
 		return 1;

@@ -244,6 +244,170 @@ A full-screen scan now takes ~93 ms, of which ~45 ms is driver/PXP overhead
 independent of the pulse length, so full-screen video is panel-bound. Smaller
 moving areas scan much faster (~33–65 ms).
 
+## Overlapped mode (`KDC_MODE_STREAM`, black/white)
+
+The modes above wait for each scan to finish before sending the next. This one
+doesn't. The EPDC runs up to 63 updates at once, each on its own LUT, and a
+PARTIAL update only claims pixels whose value changes. So a new update can go
+out as soon as the driver has merged the previous one into its working buffer,
+provided it leaves pixels that are still being driven alone. The planner
+(`src/kdc_stream.c`) remembers per pixel which update last flipped it and holds
+back a new flip until that update has completed.
+
+It uses the **stock** waveform; nothing is installed. Each flip is one complete
+stock black/white change, A2 or DU:
+
+```sh
+kdc-pulse.sh restore                    # only if a pulse waveform is loaded
+kdc-demo -x a2 -t "A2 VIDEO" video      # -x du for DU; -t shows a label
+```
+
+Measured on a PW4 at 11-13 C, 2026-12-30, 0 errors, no kernel warnings:
+
+| Mode | Full-screen scene, new frames/s | Bouncing ball, new frames/s | One change at 13 C |
+| --- | --- | --- | --- |
+| Overlapped A2 (default) | **19.1** | 21.5 | 21 frames, ~250 ms |
+| Overlapped DU | 18.1 | 22.1 | 43 frames, ~510 ms |
+| Pulses, `install 3` | 6.6 | 8.1 | 6 pulses of 6 frames |
+
+By eye, A2 looked best overall, with a more noticeable trail behind the ball.
+DU left bad trails in every scene. The two waveforms are the same plain
+one-direction drive; DU is just about twice as long. A pixel cannot turn back
+until its change is done, so the length of a change shows up as a trail, and it
+grows in the cold (A2: 10 frames at 25 C, 15 at 19 C, 21 at 13 C).
+
+The table was measured with the first planner, which kept its per-pixel state in
+byte maps. The current one keeps bits, grouped by tile. Same scene and
+session, 12-13 C, 2026-12-30:
+
+| Planner | Planning a full-screen step, live | Alone (`kdc-bench`, plan + copy) | Submit until accepted | New frames/s |
+| --- | --- | --- | --- | --- |
+| Byte maps, A2 | 35.7 ms | 24.8 ms (split: 38.1) | 41.5 ms | 19.8 |
+| **Bits, A2** | **6.5 ms** | **6.2 ms** (split: 6.2) | 34.6 ms | **22.9** |
+| **Bits, split 5** | **6.3 ms** | | 34.6 ms | **23.1** |
+
+(New frames/s here and above is averaged over the whole run including the
+second or so of finishing up, so it is a little lower than during motion.)
+
+The scene is synthetic, without video decoding. What limits it now is the
+driver: ~35 ms from submit to accepted for a full-screen update.
+`tools/kdc-probe.c` measures the driver side alone (~34 ms per full-screen
+update, ~6 ms for an eighth of the screen; the same in the panel's native
+rotation).
+
+### Looking ahead in video (`stream_hold_ms`)
+
+A pixel that video turns back before its change is over finishes the wrong
+change first and stands out at full contrast for up to two changes (seen on a
+PW4 as dark and white slivers where a shape just was). With `stream_hold_ms`
+a change only counts once it has lasted that long; `-1` matches it to the
+waveform (0.68 of a change). The player makes up for the delay by publishing
+frames `kdc_lead_ms()` early, which also starts each change before it is due.
+
+Bad Apple at 24 fps through the real planner on a PC, three 14 s sections, a
+linear ink model and the PW4's timing at 13 C (not measured on the panel):
+
+| | Before | With look-ahead |
+| --- | --- | --- |
+| Pixels clearly wrong for more than 0.17 s | 25-52k | 1-3k |
+| Mean picture error, pixels | 130-247k | 49-101k |
+| Pixel changes per second | 842-1399k | 636-1078k |
+
+Quick flashes and thin, fast details are lost.
+
+### Even black in video (`stream_repaint_ms`)
+
+After A2 changes black is slightly uneven: pale outlines where shapes ended,
+paler areas that were driven less. The stock waveform has a way to even that
+out: 0x00 -> 0x11 drives nothing, and 0x11 -> 0x00 with DU drives only black (21
+frames at 13 C, 5 at 25 C). kdc checks both for every temperature in the loaded
+waveform and leaves the repaint out if they don't hold.
+
+`kdc-probe edges` compared the options on a PW4 at 13 C: repainting only the old
+edges left *darker* rings, repainting the whole black area made it even. So all
+black pixels in and next to tiles that changed are repainted. Doing them all at
+once showed as a pulse in video, so each step takes one pixel of every 2x2 block
+and a complete repaint is four steps, spread over at least `stream_repaint_ms`.
+A step blocks its pixels for most of a second, so frames are queued about that
+long (0.9 s at 13 C, 0.55 s at 25 C, included in `kdc_lead_ms()`), and only
+pixels that stay black throughout are used. `kdc_skip()` drops the queue, for
+pausing.
+
+On a PC, Bad Apple gets about 20% fewer (partly larger) updates per second with
+it, and a picture error within 4%. It adds a small black-only drive that nothing
+balances; what that does to a panel over a long time is not known.
+
+### Keeping the driver free for the next frame
+
+A frame is dropped when the previous one is still waiting as it comes in, and
+in detailed 24 fps video that happened with a quarter of the CPU idle (PW4 at 16 C:
+8% of a teaser). A replay on a PC that charges ~6 ms per update plus 34 ms times
+its share of the screen came within 4% of the update counts on the Kindle; the
+per-update cost is fitted, not measured directly. So with queued frames:
+
+- Pixels that had to wait go out with the next frame if it is due within 40 ms
+  (`STREAM_CLEAR_MS`), not in a step of their own.
+- Areas of one step are merged when the larger update is cheaper than two.
+
+In the replay, four 25 s clips went from 10-14% dropped frames to none, with 3-8%
+less smearing.
+
+### Tried and dropped: stock grays for still areas
+
+Idea: let areas that hold still settle into the 4 shades of the stock DU4
+waveform, and leave them with DU when they move again (A2 can't). `kdc-probe
+grays A.pgm B.pgm` shows it next to plain dots (PW4 at 13 C, brightness measured
+from phone photos, so approximate):
+
+- The light gray is nearly white (0.80 instead of 0.67); mixing the shades by
+  their real brightness makes up for that.
+- Leaving gray does not come out even. After a cut, areas that had been black
+  were 0.27 (of black to white) brighter than areas that had been gray. With
+  dots and A2 the same step was 0.05-0.09.
+- Settling takes 0.6 s and leaving 0.5 s, against 0.28 s for an A2 change.
+
+### Split changes (`stream_split`, `-x split`)
+
+The A2 trail fades by itself: it is the time a change takes, not leftover ink.
+With `stream_split`, a change is made of short pulses, so a pixel can turn back
+partway. This needs the pulse waveform in the DU4 slot; `install 2` gives 5
+pieces per change, `install 3` gives 3. **Use `install 2`.**
+
+```sh
+kdc-pulse.sh install 2
+kdc-demo -x split -t "SPLIT 5 BALL" bounce
+kdc-pulse.sh restore
+```
+
+Measured on the same PW4 at 12-13 C, 2026-12-30, 0 update errors:
+
+| Mode | Ball, new frames/s | Ball, scans/s | Trail by eye | Full-screen scene, new frames/s |
+| --- | --- | --- | --- | --- |
+| A2, whole changes | 21.4, 23.5 | 40, 45 | longest | **19.1** (earlier run) |
+| Split, 3 pieces | 23.1 | 87 | not judged | - |
+| Split, 5 pieces | 23.3 | 87 | **shortest** | 16.0, now 23.1 |
+
+Every piece costs an update, and large updates are slow (~42 ms), so pieces are
+only used while at most a quarter of the tiles have work; the full-screen scene
+ran on whole changes throughout. With the first planner, split still slowed it
+down (16.0). Now levels are only tracked in tiles that have pixels partway, so
+split costs nothing there, and the ball runs at 115 scans/s instead of 87.
+
+**Not for video.** In gmplay, split left visible artifacts behind and motion
+looked uneven. Bad Apple run through the real planner on a PC (24 fps, panel
+timing as measured at 13 C, five sections) shows two likely reasons: 14-31% of
+the finished changes had turned back partway, so the pixel never got a full
+push to black or white, and the planner switched between pieces and whole
+changes 2-6 times a second. Whole A2 changes have neither problem. Use split
+for small objects moving over a plain background.
+
+Above about 33 C one `install 2` piece is too short to track, and whole changes
+are used instead.
+
+The kernel logs "Update region is outside bounds of framebuffer" about once per
+`kdc-pulse.sh install`. The cause has not been traced; it did not appear in the
+overlapped runs on the stock waveform.
+
 ## Gray mode (state model)
 
 With response curves calibrated, kdc doesn't count doses. Every pixel keeps an
@@ -384,11 +548,13 @@ ioctls) but a different waveform format and update struct. See
 | `include/kdc.h` | Public API |
 | `src/kdc.c` | Mailbox, display thread, scan pipeline, cleans, safety checks |
 | `src/kdc_plan.c` | Per-pixel planner, tiles, bands (the hot loops) |
+| `src/kdc_stream.c` | Planner for the overlapped black/white mode |
 | `src/kdc_dev.c` | mxcfb ioctls, plus the simulated panel |
 | `src/kdc_wfm.c` | Waveform parse, pulse patch, CRC |
 | `src/mxcfb_pw4.h` | PW4 ioctl ABI (Lab126 80-byte `mxcfb_update_data`) |
 | `tools/kdc-wfm.c` | `info`, `probe`, `patch`, `verify` |
-| `tools/kdc-demo.c` | `bounce`, `transition` (gray test) or raw gray video from stdin |
+| `tools/kdc-probe.c` | `info` (read-only) and `time`: driver cost, serial vs overlapped updates |
+| `tools/kdc-demo.c` | `bounce`, `video`, `transition` (gray test) or raw gray video from stdin |
 | `tools/kdc-cal.c` | Gray calibration ladders (`stage1`, `stage2`, `--long`, `clear`) |
 | `tools/cal/` | Photo analysis and model fitting (Python + Pillow) |
 | `presets/*.doses` | Calibrated presets (gray `install1`/`install2`/`install3`, dual `install1_long3`/`install1_long6`, video `install3_video`, gray video `install1_long3_video`) |

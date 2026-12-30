@@ -139,6 +139,23 @@ int kdc_wfm_drive_frames(const uint8_t *f, size_t len, const kdc_wfm_info_t *wi,
 	return count;
 }
 
+int kdc_wfm_drive_split(const uint8_t *f, size_t len, const kdc_wfm_info_t *wi, int mode, int temp,
+                        int old4, int new4, int *black, int *white)
+{
+	uint64_t n;
+	size_t off;
+	*black = *white = 0;
+	if (!wi->frame_bytes || kdc_wfm_phase(f, len, wi, mode, temp, &n, &off))
+		return -1;
+	int idx = (new4 << 4) | old4;
+	for (uint64_t fr = 0; fr < n; fr++) {
+		int d = f[off + fr * wi->frame_bytes + (idx >> 1)] >> ((idx & 1) * 4) & 0xF;
+		*black += d == 1;
+		*white += d != 0 && d != 1;
+	}
+	return 0;
+}
+
 int kdc_wfm_temp_index(const kdc_wfm_info_t *wi, int temp_c)
 {
 	int idx = 0;

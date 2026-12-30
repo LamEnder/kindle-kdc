@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "kdc.h"
+#include "font.h"
 #include "kdc_dev.h"
 #include "kdc_wfm.h"
 #include "mxcfb_pw4.h"
@@ -34,42 +35,6 @@
 #define CMD_HOLD 0x88
 
 static const uint8_t SHADE[4] = { 0x00, 0x55, 0xAA, 0xFF };   /* K D L W */
-
-/* ---- 3x5 font -------------------------------------------------------- */
-static const char *glyph(char c)
-{
-	switch (c) {
-	case '0': return "111101101101111";
-	case '1': return "010110010010111";
-	case '2': return "111001111100111";
-	case '3': return "111001111001111";
-	case '4': return "101101111001001";
-	case '5': return "111100111001111";
-	case '6': return "111100111101111";
-	case '7': return "111001001001001";
-	case '8': return "111101111101111";
-	case '9': return "111101111001111";
-	case 'K': return "101101110101101";
-	case 'D': return "110101101101110";
-	case 'L': return "100100100100111";
-	case 'W': return "101101101111101";
-	case '>': return "100010001010100";
-	case '+': return "000010111010000";
-	default:  return "000000000000000";
-	}
-}
-
-static void text(uint8_t *img, int w, int x, int y, int scale, const char *s, uint8_t v)
-{
-	for (; *s; s++, x += 4 * scale) {
-		const char *g = glyph(*s);
-		for (int r = 0; r < 5; r++)
-			for (int c = 0; c < 3; c++)
-				if (g[r * 3 + c] == '1')
-					for (int yy = 0; yy < scale; yy++)
-						memset(img + (size_t)(y + r * scale + yy) * w + x + c * scale, v, (size_t)scale);
-	}
-}
 
 static void rect(uint8_t *img, int w, int x, int y, int rw, int rh, uint8_t v)
 {
