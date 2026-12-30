@@ -1,6 +1,7 @@
 #include "kdc_stream.h"
 #include "kdc_noise.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,19 +11,26 @@
 
 #define NBUF (KDC_STREAM_MAX_STEPS + 2)
 
-static void set_dither(kdc_stream_t *s, int fine)
+/* The curve moves the thresholds, not the pixels: white where curve(v) > t. */
+void kdc_stream_dither(kdc_stream_t *s, int fine, double tone)
 {
+	uint8_t curve[256];
+	for (int v = 0; v < 256; v++)
+		curve[v] = (uint8_t)(tone > 1 ? 255 * pow(v / 255.0, tone) + 0.5 : v);
 	for (int y = 0; y < 64; y++)
 		for (int x = 0; x < 64; x++) {
-			s->thr[y][x] = fine ? kdc_noise[y][x] : kdc_dither_threshold(x, y);
+			const int t = fine ? kdc_noise[y][x] : kdc_dither_threshold(x, y);
+			int v = 0;
+			while (v < 255 && curve[v] <= t) v++;
+			s->thr[y][x] = (uint8_t)(v ? v - 1 : 0);
 			/* v > thr_video is the same as (v - 16) * 255 / 219 > thr */
-			int v = 16;
+			v = 16;
 			while (((v - 16) * 255 + 109) / 219 <= s->thr[y][x]) v++;
 			s->thr_video[y][x] = (uint8_t)(v - 1);
 		}
 }
 
-void kdc_stream_fine(kdc_stream_t *s) { set_dither(s, 1); }
+void kdc_stream_fine(kdc_stream_t *s) { kdc_stream_dither(s, 1, 1); }
 
 int kdc_stream_init(kdc_stream_t *s, int w, int h, int inverted, int pieces)
 {
@@ -52,7 +60,7 @@ int kdc_stream_init(kdc_stream_t *s, int w, int h, int inverted, int pieces)
 		kdc_stream_free(s);
 		return -1;
 	}
-	set_dither(s, 0);
+	kdc_stream_dither(s, 0, 1);
 	/* All white. Bits beyond the right and bottom edge stay 0 for good. */
 	for (int y = 0; y < h; y++)
 		for (int tx = 0; tx < s->tcols; tx++) {

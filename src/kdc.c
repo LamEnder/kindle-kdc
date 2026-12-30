@@ -1204,6 +1204,10 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 		return KDC_ERR_BATTERY;
 	}
 	const int stream = k->cfg.mode == KDC_MODE_STREAM;
+	if (stream && !(k->cfg.stream_tone >= 0 && k->cfg.stream_tone <= 3)) {
+		set_err(k, "stream_tone must be 0 to 3");
+		return KDC_ERR_ARG;
+	}
 	if (!k->dev.sim) {
 		int r = stream ? probe_stream(k) : probe_pulse(k);
 		if (r) return r;
@@ -1227,7 +1231,7 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 			set_err(k, "out of memory");
 			return KDC_ERR_NOMEM;
 		}
-		if (k->cfg.stream_fine_dither) kdc_stream_fine(&k->stream);
+		kdc_stream_dither(&k->stream, k->cfg.stream_fine_dither, k->cfg.stream_tone);
 		/* The mailbox tracks damage per tile; no per-pixel plan is needed. */
 		k->plan.w = k->w;
 		k->plan.h = k->h;

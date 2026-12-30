@@ -112,6 +112,8 @@ void kdc_stream_free(kdc_stream_t *s);
 
 /* Blue noise instead of the 8x8 pattern. Before the first frame. */
 void kdc_stream_fine(kdc_stream_t *s);
+/* Dots and tone curve (see stream_tone). Before the first frame. */
+void kdc_stream_dither(kdc_stream_t *s, int fine, double tone);
 
 /* Takes new targets from frame for the tiles flagged (1) in damage. Tiles where
  * no pixel's target changes stay as they were, so generous damage is cheap. */

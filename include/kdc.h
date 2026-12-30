@@ -62,6 +62,12 @@ typedef struct {
 	 * suitable transition. */
 	int stream_repaint_ms;
 	int stream_fine_dither;     /* KDC_MODE_STREAM: 1 = blue noise dots, no visible grid */
+	/* KDC_MODE_STREAM: tone curve, exponent 1 to 3 (0 or 1 = off). Video values
+	 * aren't linear in light but the share of white dots is, so without a
+	 * curve midtones come out too bright. 2.2 would be the full correction;
+	 * 1.25 looked best for video on a PW4 (1.5 in a still picture, but too dark
+	 * in motion). Costs nothing per frame. */
+	double stream_tone;
 	/* KDC_MODE_STREAM, for video: overrides the controller's temperature
 	 * compensation, which makes drives longer as the panel temperature drops.
 	 * From 12 C to below this, black/white changes are driven as at this

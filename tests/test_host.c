@@ -1302,6 +1302,36 @@ static void test_stream_counts(void)
 	CHECK(st.frames_blocked <= st.frames_merged);
 }
 
+/* The curve must act like applying it to the picture; without one, nothing
+ * changes. Black stays black, white stays white. */
+static void test_stream_tone(void)
+{
+	kdc_stream_t s;
+	CHECK(kdc_stream_init(&s, 64, 64, 0, 1) == 0);
+	for (int fine = 0; fine < 2; fine++) {
+		static uint8_t base[64][64];
+		int bad = 0;
+		double white[3] = { 0 };
+		kdc_stream_dither(&s, fine, 0);
+		memcpy(base, s.thr, sizeof base);
+		kdc_stream_dither(&s, fine, 1);
+		CHECK(!memcmp(base, s.thr, sizeof base));
+		kdc_stream_dither(&s, fine, 1.25);
+		for (int y = 0; y < 64; y++)
+			for (int x = 0; x < 64; x++) {
+				if (!fine) CHECK(base[y][x] == kdc_dither_threshold(x, y));
+				for (int v = 0; v < 255; v++)
+					bad += (v > s.thr[y][x]) != ((int)(255 * pow(v / 255.0, 1.25) + 0.5) > base[y][x]);
+				bad += 255 <= s.thr[y][x] || 16 > s.thr_video[y][x] || 235 <= s.thr_video[y][x];
+				white[0] += 64 > s.thr[y][x]; white[1] += 128 > s.thr[y][x]; white[2] += 192 > s.thr[y][x];
+			}
+		CHECK(bad == 0);
+		printf("tone 1.25, %s dots: 25/50/75%% gray -> %.0f/%.0f/%.0f%% white\n", fine ? "fine" : "plain",
+		       white[0] / 40.96, white[1] / 40.96, white[2] / 40.96);
+	}
+	kdc_stream_free(&s);
+}
+
 /* Frames drawn row by row must end up exactly like the same frames drawn
  * into the buffer, for any area and when both kinds are mixed. */
 static void test_stream_rows(int fine)
@@ -1321,6 +1351,7 @@ static void test_stream_rows(int fine)
 	kdc_close(k[0]);
 	c.stream_hold_ms = 10;
 	c.stream_fine_dither = fine;
+	c.stream_tone = fine ? 1.25 : 0;
 	for (int i = 0; i < 2; i++) {
 		CHECK(kdc_open(&k[i], &c) == KDC_OK);
 		if (!k[i]) return;
@@ -1479,6 +1510,7 @@ int main(int argc, char **argv)
 	test_stream_uneven();
 	test_stream_burst(0);
 	test_stream_burst(1);
+	test_stream_tone();
 	test_stream_rows(0);
 	test_stream_rows(1);
 	test_stream_wrap();
