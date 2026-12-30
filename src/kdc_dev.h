@@ -8,6 +8,7 @@
 
 typedef struct {
 	int sim;
+	int sim_temperature;
 	int fd;
 	uint8_t *map;
 	size_t map_len;
@@ -49,6 +50,10 @@ int kdc_dev_wait(kdc_dev_t *d, uint32_t marker);
  * completes, and this wait still reads the marker when it wakes up. */
 int kdc_dev_wait_submitted(kdc_dev_t *d, uint32_t marker);
 int kdc_dev_temperature(kdc_dev_t *d, int *celsius);
+/* Overrides the temperature for all updates; TEMP_USE_AMBIENT ends that. */
+int kdc_dev_set_temperature(kdc_dev_t *d, int celsius);
+extern int kdc_dev_sim_override;    /* simulator: 0 = ambient */
+extern int kdc_dev_sim_warm_flash;  /* simulator: GC16 updates sent while overridden */
 int kdc_dev_set_pwrdown(kdc_dev_t *d, int ms);
 int kdc_dev_restore_pwrdown(kdc_dev_t *d);
 

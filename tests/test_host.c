@@ -12,6 +12,7 @@
 #include "kdc.h"
 #include "stream_ref.h"
 #include "kdc_wfm.h"
+#include "kdc_dev.h"
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -1244,6 +1245,48 @@ static void test_stream_burst(int paint)
 	CHECK(!paint || st.repaints > 0);
 }
 
+/* stream_warm_c: on only while streaming on a cool panel, never for flashes,
+ * and gone after closing, also when a crash had left it on. */
+static void test_stream_warm(void)
+{
+	static const struct { int panel, warm, drive; } want[] = {
+		{ 14, 0, 14 }, { 14, 21, 21 }, { 12, 21, 21 }, { 11, 21, 11 }, { 20, 21, 21 }, { 21, 21, 21 }, { 25, 21, 25 },
+	};
+	kdc_dev_sim_warm_flash = 0;
+	for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+		kdc_t *k = NULL;
+		kdc_config_t c;
+		kdc_stats_t st;
+		kdc_config_default(&c);
+		c.sim = 1; c.sim_width = 128; c.sim_height = 96;
+		c.mode = KDC_MODE_STREAM;
+		c.sim_submit_ms = 1; c.sim_drive_ms = 5;
+		c.sim_temperature_c = want[i].panel;
+		c.stream_warm_c = want[i].warm;
+		kdc_dev_sim_override = want[i].warm ? 30 : 0;       /* left by a crash */
+		CHECK(kdc_open(&k, &c) == KDC_OK);
+		if (!k) return;
+		const int on = want[i].drive != want[i].panel;
+		CHECK(kdc_dev_sim_override == (on ? want[i].warm : 0));
+		for (int n = 0; n < 6; n++) {
+			uint8_t *f = kdc_frame_begin(k, 0);
+			memset(f, n & 1 ? 0 : 0xFF, 128 * 96);
+			CHECK(kdc_frame_publish(k, NULL, 0) == KDC_OK);
+			if (n == 3) kdc_clean(k);
+			usleep(8000);
+		}
+		CHECK(kdc_flush(k, 2000) == KDC_OK);
+		CHECK(kdc_dev_sim_override == (on ? want[i].warm : 0));
+		kdc_get_stats(k, &st);
+		CHECK(st.temperature_c == want[i].panel);
+		CHECK(st.drive_temperature_c == want[i].drive);
+		CHECK(st.cleans >= 2);
+		kdc_close(k);
+		CHECK(kdc_dev_sim_override == 0);
+	}
+	CHECK(kdc_dev_sim_warm_flash == 0);
+}
+
 static void test_stream_counts(void)
 {
 	kdc_stats_t st;
@@ -1432,6 +1475,7 @@ int main(int argc, char **argv)
 	test_stream_room();
 	test_stream_late();
 	test_stream_counts();
+	test_stream_warm();
 	test_stream_uneven();
 	test_stream_burst(0);
 	test_stream_burst(1);

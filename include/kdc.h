@@ -62,6 +62,12 @@ typedef struct {
 	 * suitable transition. */
 	int stream_repaint_ms;
 	int stream_fine_dither;     /* KDC_MODE_STREAM: 1 = blue noise dots, no visible grid */
+	/* KDC_MODE_STREAM, for video: on a panel from 12 C to below this, drive
+	 * black/white changes as if it were this warm (0 = off). Shorter drives
+	 * smear less, but the ink may not finish: tested at 21 C (0.14 s) on a
+	 * PW4 at 14 C. Uses the driver's global temperature override, so white
+	 * flashes and kdc_close() go back to the measured temperature. */
+	int stream_warm_c;
 
 	/* KDC_MODE_DITHER: scans a pixel is driven after it changes, 1..60.
 	 * 0 (default) = automatic: 18 reference-temperature frames of drive,
@@ -132,6 +138,7 @@ typedef struct {
 	int sim_width, sim_height;
 	int sim_install;            /* KDC_MODE_STREAM split: N of "install N" (3) */
 	double sim_submit_ms, sim_drive_ms; /* KDC_MODE_STREAM panel timing */
+	int sim_temperature_c;      /* 0 = 25 */
 } kdc_config_t;
 
 typedef struct {
@@ -152,7 +159,8 @@ typedef struct {
 	int dual;                   /* 1 = long pulses in use */
 	int history;                /* 1 = route (history) corrections in use */
 	uint64_t long_updates;      /* updates sent with the long slot */
-	int temperature_c;
+	int temperature_c;          /* measured */
+	int drive_temperature_c;    /* what the drive is chosen for, see stream_warm_c */
 	uint64_t repaints;          /* KDC_MODE_STREAM: black repaints, quarters */
 	int stream_pieces;          /* KDC_MODE_STREAM: pulses per split change, 1 = no split */
 	uint64_t piece_scans;       /* KDC_MODE_STREAM: scans made of pieces */
@@ -201,6 +209,8 @@ int kdc_config_load_doses(kdc_config_t *c, const char *path, char *err, size_t e
  * always pass it to kdc_close(). */
 int kdc_open(kdc_t **out, const kdc_config_t *c);
 void kdc_close(kdc_t *k);
+/* For crash handlers (async-signal-safe): ends stream_warm_c's override. */
+void kdc_crash_restore(void);
 
 int kdc_width(const kdc_t *k);
 int kdc_height(const kdc_t *k);

@@ -15,6 +15,8 @@
 
 #include "mxcfb_pw4.h"
 
+int kdc_dev_sim_override, kdc_dev_sim_warm_flash;
+
 static int fail(char *err, size_t errlen, const char *fmt, ...)
 {
 	va_list ap;
@@ -37,6 +39,7 @@ int kdc_dev_open(kdc_dev_t *d, const kdc_config_t *c, char *err, size_t errlen)
 	d->fd = -1;
 	if (c->sim) {
 		d->sim = 1;
+		d->sim_temperature = c->sim_temperature_c;
 		d->w = c->sim_width > 0 ? c->sim_width : 1072;
 		d->h = c->sim_height > 0 ? c->sim_height : 1448;
 		d->stride = d->w + 16;          /* like the real fb: stride > width */
@@ -215,6 +218,7 @@ int kdc_dev_update(kdc_dev_t *d, kdc_rect_t r, int waveform, int full,
 		if (d->sim_async) sim_apply_async(d, r, waveform, full);
 		else sim_apply(d, r, waveform, full);
 		if (resolved) *resolved = waveform;
+		if (kdc_dev_sim_override && waveform == WAVEFORM_MODE_GC16) kdc_dev_sim_warm_flash++;
 		return 0;
 	}
 	struct mxcfb_update_data u;
@@ -262,9 +266,32 @@ int kdc_dev_wait_submitted(kdc_dev_t *d, uint32_t marker)
 	return xioctl(d->fd, MXCFB_WAIT_FOR_UPDATE_SUBMISSION, &marker) < 0 ? -1 : 0;
 }
 
+static volatile int warm_fd = -1;
+
+int kdc_dev_set_temperature(kdc_dev_t *d, int celsius)
+{
+	const int ambient = celsius == TEMP_USE_AMBIENT;
+	if (d->sim) { kdc_dev_sim_override = ambient ? 0 : celsius; return 0; }
+	int32_t t = celsius;
+	if (!ambient) warm_fd = d->fd;
+	if (xioctl(d->fd, MXCFB_SET_TEMPERATURE, &t) < 0 && !(ambient && errno == EINVAL))
+		return -1;
+	if (ambient) warm_fd = -1;
+	return 0;
+}
+
+void kdc_crash_restore(void)
+{
+	int32_t t = TEMP_USE_AMBIENT;
+	if (warm_fd >= 0) ioctl(warm_fd, MXCFB_SET_TEMPERATURE, &t);
+}
+
 int kdc_dev_temperature(kdc_dev_t *d, int *celsius)
 {
-	if (d->sim) { *celsius = 25; return 0; }
+	if (d->sim) {
+		*celsius = kdc_dev_sim_override ? kdc_dev_sim_override : d->sim_temperature ? d->sim_temperature : 25;
+		return 0;
+	}
 	int32_t t = 0;
 	if (xioctl(d->fd, MXCFB_GET_TEMPERATURE, &t) < 0)
 		return -1;

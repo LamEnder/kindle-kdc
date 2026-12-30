@@ -76,6 +76,9 @@ _Static_assert(sizeof(struct mxcfb_update_data) == 80, "mxcfb_update_data ABI");
 #define MXCFB_SET_PWRDOWN_DELAY        _IOW('F', 0x30, int32_t)
 #define MXCFB_GET_PWRDOWN_DELAY        _IOR('F', 0x31, int32_t)
 #define MXCFB_WAIT_FOR_UPDATE_SUBMISSION _IOW('F', 0x37, uint32_t)
+/* RAM only: used for every update until set to TEMP_USE_AMBIENT, for which the
+ * driver stores the value but answers EINVAL. */
+#define MXCFB_SET_TEMPERATURE          _IOW('F', 0x2C, int32_t)
 #define MXCFB_GET_TEMPERATURE          _IOR('F', 0x38, int32_t)
 
 #endif

@@ -21,7 +21,12 @@
  *                      pxp_dispatch at its own priority and at -15; its
  *                      priority is put back afterwards
  *
- * "time", "edges", "grays", "queue" and "load" need the UI paused (kdc-session.sh pause) and the stock waveform
+ *   kdc-probe warm     the same moving shapes with the driver told that the panel
+ *                      is warmer than it is, which shortens the drive: less
+ *                      smear, but does the ink still finish? Tap by tap
+ *   kdc-probe ambient  back to the measured temperature ("warm" does so too)
+ *
+ * "time", "edges", "grays", "warm", "queue" and "load" need the UI paused (kdc-session.sh pause) and the stock waveform
  * loaded (kdc-pulse.sh restore). It puts the fb mode and contents back.
  *
  * What it answers:
@@ -587,6 +592,158 @@ static int edges(int sim)
 	return bad ? 1 : 0;
 }
 
+static int set_temp(int32_t t)
+{
+	int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC), r = fd < 0 ? -1 : 0;
+	if (!r && ioctl(fd, MXCFB_SET_TEMPERATURE, &t) < 0 && !(t == TEMP_USE_AMBIENT && errno == EINVAL)) r = -1;
+	if (r) perror("temperature");
+	if (fd >= 0) close(fd);
+	return r;
+}
+
+static int panel_temp(void)
+{
+	int32_t t = -1;
+	int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+	if (fd >= 0) {
+		if (ioctl(fd, MXCFB_GET_TEMPERATURE, &t) < 0) t = -1;
+		close(fd);
+	}
+	return t;
+}
+
+/* A white flash at the measured temperature. */
+static int fresh(void)
+{
+	kdc_dev_t d;
+	if (open_dev(&d)) return -1;
+	for (int y = 0; y < d.h; y++) memset(d.fb + (size_t)y * d.stride, 0xFF, (size_t)d.w);
+	int r = whole(&d, WAVEFORM_MODE_GC16, 1);
+	kdc_dev_close(&d);
+	return r;
+}
+
+static void disc(uint8_t *f, int w, int cx, int cy, int r, int y0, int y1, uint8_t v)
+{
+	for (int y = cy - r; y <= cy + r; y++) {
+		int dx = 0;
+		if (y < y0 || y >= y1) continue;
+		while ((dx + 1) * (dx + 1) + (y - cy) * (y - cy) <= r * r) dx++;
+		int a = cx - dx < 0 ? 0 : cx - dx, b = cx + dx >= w ? w - 1 : cx + dx;
+		if (b >= a) memset(f + (size_t)y * w + a, v, (size_t)(b - a + 1));
+	}
+}
+
+static int bounce(int t, int range) { t %= 2 * range; return t < range ? t : 2 * range - t; }
+
+/* Balls over white, black and gray, and a square that changes every 2 s. */
+static void shapes(uint8_t *f, int w, int h, int i, const char *label)
+{
+	const int top = 150, third = (h - top) / 3, r = 90;
+	memset(f, 0xFF, (size_t)w * top);
+	text(f, w, 30, 15, 20, label, 0);
+	for (int y = 20; y < top - 20; y++) memset(f + (size_t)y * w + w - 240, i / 48 & 1 ? 0xFF : 0, 200);
+	static const uint8_t back[3] = { 0xFF, 0x00, 0x80 }, ball[3] = { 0x00, 0xFF, 0x00 };
+	for (int b = 0; b < 3; b++) {
+		int y0 = top + b * third, y1 = b == 2 ? h : y0 + third;
+		memset(f + (size_t)y0 * w, back[b], (size_t)w * (size_t)(y1 - y0));
+		disc(f, w, r + bounce(i * (10 + 8 * b), w - 2 * r), y0 + r + bounce(i * 7, third - 2 * r), r, y0, y1, ball[b]);
+	}
+}
+
+static int tapped(int fd, int *down)
+{
+	struct input_event ev;
+	while (fd >= 0 && read(fd, &ev, sizeof ev) == (ssize_t)sizeof ev) {
+		if (ev.type != EV_ABS || ev.code != ABS_MT_TRACKING_ID) continue;
+		if (ev.value >= 0) *down = 1;
+		else if (*down) return 1;
+	}
+	return 0;
+}
+
+static int warm(int sim)
+{
+	static const int32_t set[3] = { TEMP_USE_AMBIENT, 18, 21 };
+	static const char *name[3] = { "1", "2", "3" };
+	int bad = 0, touch = sim ? -1 : touch_open(), real = sim ? 15 : panel_temp();
+	if (!sim && (touch < 0 || real < 12 || real >= 18)) {
+		fprintf(stderr, "no touchscreen, or the panel (%d C) isn't at 12 to 17 C; nothing done\n", real);
+		return 1;
+	}
+	int batt = kdc_battery_pct();
+	/* kdc checks this too, but by the temperature the driver reports. */
+	if (!sim && batt >= 0 && batt <= 60) { fprintf(stderr, "battery %d%%: charge first\n", batt); return 1; }
+	printf("panel %d C, battery %d%%\n", real, batt);
+	if (!sim) {
+		kdc_dev_t d;
+		if (open_dev(&d)) return 1;
+		uint8_t *img = malloc((size_t)d.w * d.h);
+		if (!img) return 1;
+		memset(img, 0xFF, (size_t)d.w * d.h);
+		text(img, d.w, d.w / 2 - 22 * (d.w / 40), d.h / 2 - 5 * (d.w / 40), d.w / 40 * 4, "TAP", 0);
+		for (int y = 0; y < d.h; y++) memcpy(d.fb + (size_t)y * d.stride, img + (size_t)y * d.w, (size_t)d.w);
+		free(img);
+		bad = whole(&d, WAVEFORM_MODE_GC16, 1);
+		kdc_dev_close(&d);
+		printf("waiting for a tap\n");
+		fflush(stdout);
+		if (bad || wait_tap(touch, 2700)) { printf("no tap, stopping\n"); stop = 1; }
+	}
+	for (int run = 0; run < 6 && !bad && !stop; run++) {     /* 1 2 3, and once more */
+		int n = run % 3, down = 0, i = 0;
+		kdc_config_t c;
+		kdc_stats_t st;
+		kdc_t *k = NULL;
+		kdc_config_default(&c);
+		c.sim = sim;
+		c.mode = KDC_MODE_STREAM;
+		c.stream_hold_ms = -1;
+		c.stream_repaint_ms = 2500;
+		c.stream_fine_dither = 1;
+		if (!sim && (set_temp(TEMP_USE_AMBIENT) || fresh() || set_temp(set[n]))) { bad = 1; break; }
+		if (kdc_open(&k, &c) != KDC_OK) {
+			fprintf(stderr, "kdc: %s\n", k ? kdc_last_error(k) : "no memory");
+			bad = 1;
+		}
+		if (!bad) { printf("now showing %s (%d of 6)\n", name[n], run + 1); fflush(stdout); }
+		double t0 = now_ms(), end = t0 + (sim ? 1500 : 600000);
+		tapped(touch, &down);
+		down = 0;
+		for (; !bad && !stop && now_ms() < end; i++) {
+			if (i > 24 && tapped(touch, &down)) break;
+			uint8_t *f = kdc_frame_begin(k, 0);
+			shapes(f, kdc_width(k), kdc_height(k), i, name[n]);
+			if (kdc_frame_publish(k, NULL, 0) != KDC_OK) { fprintf(stderr, "kdc: %s\n", kdc_last_error(k)); bad = 1; }
+			double left = t0 + (i + 1) * 1000 / 24.0 - now_ms();
+			if (left > 0) usleep((useconds_t)(left * 1000));
+			if (sim && run == 2 && i == 20) {
+				FILE *o = fopen("warm.pgm", "wb");
+				if (o) { fprintf(o, "P5 %d %d 255\n", kdc_width(k), kdc_height(k)); }
+				uint8_t *g = malloc((size_t)kdc_width(k) * kdc_height(k));
+				if (o && g) { shapes(g, kdc_width(k), kdc_height(k), i, name[n]); fwrite(g, 1, (size_t)kdc_width(k) * kdc_height(k), o); }
+				free(g);
+				if (o) fclose(o);
+			}
+		}
+		if (k) {
+			kdc_flush(k, 5000);
+			kdc_get_stats(k, &st);
+			printf("%s: %d drive frames at \"%d C\", %.0f s, %d frames, %d shown, %d merged\n", name[n], st.pulse_frames,
+			       st.temperature_c, (now_ms() - t0) / 1e3, i, (int)st.frames_shown, (int)st.frames_merged);
+			fflush(stdout);
+			kdc_close(k);
+		}
+	}
+	if (!sim) {
+		if (set_temp(TEMP_USE_AMBIENT)) bad = 1;
+		fresh();
+		printf("panel temperature is measured again: %d C\n", panel_temp());
+		close(touch);
+	}
+	return bad;
+}
+
 /* Binary 8-bit PGM of exactly w x h, NULL if it isn't one. */
 static uint8_t *read_pgm(const char *path, int w, int h)
 {
@@ -740,8 +897,15 @@ int main(int argc, char **argv)
 		signal(SIGHUP, on_sig);
 		return grays(0, argv[2], argv[3]);
 	}
+	if (argc == 2 && !strcmp(argv[1], "ambient")) return set_temp(TEMP_USE_AMBIENT) ? 1 : 0;
+	if (argc == 2 && (!strcmp(argv[1], "warm") || !strcmp(argv[1], "warm-sim"))) {
+		signal(SIGINT, on_sig);
+		signal(SIGTERM, on_sig);
+		signal(SIGHUP, on_sig);
+		return warm(argv[1][4] != 0);
+	}
 	if (argc == 4 && !strcmp(argv[1], "grays-sim")) return grays(1, argv[2], argv[3]);
 	if (argc == 2 && !strcmp(argv[1], "edges-sim")) return edges(1);
-	fprintf(stderr, "usage: %s info | time | queue | load | edges | grays A.pgm B.pgm\n", argv[0]);
+	fprintf(stderr, "usage: %s info | time | queue | load | warm | ambient | edges | grays A.pgm B.pgm\n", argv[0]);
 	return 2;
 }

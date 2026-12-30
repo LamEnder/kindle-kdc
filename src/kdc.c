@@ -90,6 +90,7 @@ struct kdc {
 	int piece_frames;           /* at the current temperature */
 	uint8_t du_fpt[KDC_PULSE_MAX_TEMPS];
 	int du_frames;
+	int warm_c;                 /* temperature override in use, 0 = none */
 	int repaint;                /* black repaint in use */
 	int skip_req;
 	int inflight;               /* updates (LUTs) not completed yet */
@@ -302,7 +303,9 @@ static int env_unsafe(kdc_t *k, char *why, size_t n)
 	if (k->dev.sim || k->cfg.min_battery_pct < 0)
 		return 0;
 	int batt = kdc_battery_pct(), temp = 25;
-	if (kdc_dev_temperature(&k->dev, &temp) == 0)
+	if (k->warm_c)              /* the driver would report the override */
+		temp = k->st.temperature_c;
+	else if (kdc_dev_temperature(&k->dev, &temp) == 0)
 		k->st.temperature_c = temp;
 	if (batt < 0)
 		return 0;
@@ -319,10 +322,11 @@ static int env_unsafe(kdc_t *k, char *why, size_t n)
 
 static void update_pulse_frames(kdc_t *k)
 {
+	const int c = k->st.drive_temperature_c = k->warm_c ? k->warm_c : k->st.temperature_c;
 	if (k->dev.sim) { k->st.pulse_frames = 3; return; }
 	int idx = 0;
 	for (int t = 0; t < k->wfm.temps; t++)
-		if (k->st.temperature_c >= k->trt[t]) idx = t;
+		if (c >= k->trt[t]) idx = t;
 	k->st.pulse_frames = k->pulse.frames_per_temp[idx];
 	k->piece_frames = k->piece_fpt[idx];
 	k->du_frames = k->du_fpt[idx];
@@ -454,10 +458,18 @@ static void *waiter_thread(void *arg)
 
 /* GC16 to the targets. Nothing may be in flight. The working buffer holds
  * the same 0x00/0xFF values as the fb throughout, so no sync pass is needed. */
+#define STREAM_WARM_FROM_C 12       /* colder: untested */
+
 static int stream_clean(kdc_t *k)
 {
 	kdc_stream_settle(&k->stream, k->sub_seq, k->dev.fb, k->dev.stride);
-	if (submit_wait(k, WAVEFORM_MODE_GC16, 1) < 0)
+	/* A flash needs its full length. Nothing else is being driven now. */
+	if (k->warm_c && kdc_dev_set_temperature(&k->dev, TEMP_USE_AMBIENT) < 0)
+		return -1;
+	int r = submit_wait(k, WAVEFORM_MODE_GC16, 1);
+	if (k->warm_c && kdc_dev_set_temperature(&k->dev, k->warm_c) < 0)
+		return -1;
+	if (r < 0)
 		return -1;
 	k->st.cleans++;
 	return 0;
@@ -1183,6 +1195,9 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 	k->w = k->dev.w;
 	k->h = k->dev.h;
 
+	/* Ends an override that a crash left behind, so that this reads the panel. */
+	int warm = k->cfg.mode == KDC_MODE_STREAM && k->cfg.stream_warm_c > 0 &&
+	           kdc_dev_set_temperature(&k->dev, TEMP_USE_AMBIENT) == 0;
 	char why[128];
 	if (env_unsafe(k, why, sizeof why)) {
 		set_err(k, "refusing to start: %s (set min_battery_pct = -1 to override)", why);
@@ -1196,6 +1211,8 @@ int kdc_open(kdc_t **out, const kdc_config_t *cfg)
 		k->slot = k->st.pulse_slot = WAVEFORM_MODE_DU4;
 		kdc_dev_temperature(&k->dev, &k->st.temperature_c);
 	}
+	if (warm && k->st.temperature_c >= STREAM_WARM_FROM_C && k->st.temperature_c < k->cfg.stream_warm_c)
+		k->warm_c = k->cfg.stream_warm_c;   /* stream_clean() below switches it on */
 	update_pulse_frames(k);
 	clock_gettime(CLOCK_MONOTONIC, &k->last_env_check);
 
@@ -1360,9 +1377,9 @@ buffers:;
 	}
 	k->thread_started = 1;
 	if (k->cfg.verbose && stream)
-		fprintf(stderr, "kdc: %dx%d, overlapped %s updates, slot %d, %d frames per change at %d C\n",
+		fprintf(stderr, "kdc: %dx%d, overlapped %s updates, slot %d, %d frames per change at %d C (panel %d C)\n",
 		        k->w, k->h, k->cfg.stream_wfm == KDC_STREAM_DU ? "DU" : "A2",
-		        k->slot, k->st.pulse_frames, k->st.temperature_c);
+		        k->slot, k->st.pulse_frames, k->st.drive_temperature_c, k->st.temperature_c);
 	else if (k->cfg.verbose)
 		fprintf(stderr, "kdc: %dx%d stride %d%s, pulse slot %d, %d frames/scan at %d C\n",
 		        k->w, k->h, k->dev.stride, k->dev.inverted ? " (inverted)" : "",
@@ -1393,6 +1410,8 @@ void kdc_close(kdc_t *k)
 		pthread_mutex_unlock(&k->mu);
 		pthread_join(k->waiter, NULL);
 	}
+	if (k->warm_c)
+		kdc_dev_set_temperature(&k->dev, TEMP_USE_AMBIENT);
 	if (k->dev.map || k->dev.sim)
 		kdc_dev_restore_pwrdown(&k->dev);
 	kdc_plan_free(&k->plan);
