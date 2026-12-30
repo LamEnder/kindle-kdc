@@ -62,10 +62,11 @@ typedef struct {
 	 * suitable transition. */
 	int stream_repaint_ms;
 	int stream_fine_dither;     /* KDC_MODE_STREAM: 1 = blue noise dots, no visible grid */
-	/* KDC_MODE_STREAM, for video: on a panel from 12 C to below this, drive
-	 * black/white changes as if it were this warm (0 = off). Shorter drives
-	 * smear less, but the ink may not finish: tested at 21 C (0.14 s) on a
-	 * PW4 at 14 C. Uses the driver's global temperature override, so white
+	/* KDC_MODE_STREAM, for video: overrides the controller's temperature
+	 * compensation, which makes drives longer as the panel temperature drops.
+	 * From 12 C to below this, black/white changes are driven as at this
+	 * temperature (0 = off). Shorter drives smear less, but the ink may not
+	 * finish: tested at 21 C (0.14 s) on a PW4 at 14 C. Uses the driver's global temperature override, so white
 	 * flashes and kdc_close() go back to the measured temperature. */
 	int stream_warm_c;
 

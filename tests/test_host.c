@@ -1245,7 +1245,7 @@ static void test_stream_burst(int paint)
 	CHECK(!paint || st.repaints > 0);
 }
 
-/* stream_warm_c: on only while streaming on a cool panel, never for flashes,
+/* stream_warm_c: on only while streaming below that temperature, never for flashes,
  * and gone after closing, also when a crash had left it on. */
 static void test_stream_warm(void)
 {
